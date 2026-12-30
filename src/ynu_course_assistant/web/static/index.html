@@ -1,0 +1,744 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>云南大学本科生选课助手</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234338ca'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='16' font-family='sans-serif' font-weight='700' fill='%23ffffff'%3E云%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/app.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳至主要内容</a>
+
+  <!-- Global LAN read-only mode banner (shown only to non-loopback clients in --lan-readonly mode) -->
+  <div id="lan-readonly-banner" class="global-banner banner-warning" role="status" hidden>
+    <span class="banner-badge">只读模式</span>
+    <span>局域网只读模式：仅可在电脑本机（127.0.0.1）登录或修改任务，当前页面可实时查看监控状态与课表。</span>
+  </div>
+
+  <!-- Global Auth-Expired banner (shown in workbench when YNU session expires) -->
+  <div id="auth-expired-banner" class="global-banner banner-danger" role="alert" hidden>
+    <span class="banner-badge">会话已过期</span>
+    <span id="auth-expired-text">教务选课会话已失效，监控已自动暂停。请重新输入验证码恢复监控。</span>
+    <button type="button" id="banner-relogin-btn" class="btn btn-sm btn-danger-solid">立即重新登录</button>
+  </div>
+
+  <!-- Toast / Live notifications -->
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+
+  <div id="main-content" class="app-shell">
+    <!-- ==================== STAGE 1: PREFLIGHT GATE ==================== -->
+    <section id="preflight-view" class="stage-view stage-centered" aria-labelledby="preflight-heading">
+      <div class="stage-card preflight-card">
+        <header class="stage-header">
+          <div class="brand-lockup">
+            <span class="brand-mark" aria-hidden="true">云</span>
+            <div>
+              <h1 id="preflight-heading">云南大学本科生选课助手</h1>
+              <p class="stage-subtitle">进入前设备与网络体检 · 合规加选 · 人工验证码 · 礼貌限速</p>
+            </div>
+          </div>
+          <div class="stage-header-actions">
+            <span id="preflight-mode-badge" class="pill pill-slate">检测中…</span>
+            <button type="button" id="preflight-recheck-btn" class="btn btn-secondary btn-sm">重新检测</button>
+          </div>
+        </header>
+
+        <div id="preflight-loading" class="inline-notice notice-neutral" role="status">
+          正在检测教务选课系统连通性与本机运行环境，请稍候…
+        </div>
+
+        <div id="preflight-error" class="inline-notice notice-danger" role="alert" hidden></div>
+
+        <div id="preflight-body" class="preflight-grid" hidden>
+          <!-- Network Reachability Card -->
+          <article class="info-card" aria-labelledby="pf-net-title">
+            <div class="info-card-head">
+              <h2 id="pf-net-title">教务网络连通性</h2>
+              <span id="pf-reach-badge" class="pill pill-slate">未知</span>
+            </div>
+            <dl class="kv-list">
+              <div class="kv-row">
+                <dt>目标地址</dt>
+                <dd><code id="pf-target-url" class="mono-text">—</code></dd>
+              </div>
+              <div class="kv-row">
+                <dt>HTTP 状态</dt>
+                <dd><span id="pf-http-status" class="mono-badge">—</span></dd>
+              </div>
+              <div class="kv-row">
+                <dt>响应延迟</dt>
+                <dd><span id="pf-latency" class="mono-badge">—</span></dd>
+              </div>
+              <div class="kv-row">
+                <dt>服务器时钟偏差</dt>
+                <dd><span id="pf-clock-offset" class="mono-badge">—</span></dd>
+              </div>
+              <div class="kv-row">
+                <dt>网络暴露模式</dt>
+                <dd><span id="pf-network-exposure" class="pill pill-slate">—</span></dd>
+              </div>
+              <div class="kv-row">
+                <dt>检测时间</dt>
+                <dd><span id="pf-local-time" class="mono-text">—</span></dd>
+              </div>
+            </dl>
+            <p id="pf-detail" class="card-detail"></p>
+          </article>
+
+          <!-- Device & Keep-Awake Card -->
+          <article class="info-card" aria-labelledby="pf-device-title">
+            <div class="info-card-head">
+              <h2 id="pf-device-title">运行设备与防休眠提示</h2>
+              <span id="pf-os-badge" class="pill pill-indigo">—</span>
+            </div>
+            <dl class="kv-list">
+              <div class="kv-row">
+                <dt>操作系统</dt>
+                <dd id="pf-os-info">—</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Python 版本</dt>
+                <dd><span id="pf-python-version" class="mono-badge">—</span></dd>
+              </div>
+            </dl>
+            <div class="keep-awake-box">
+              <p class="keep-awake-title">防休眠常亮建议</p>
+              <p id="pf-keep-awake-tip" class="keep-awake-tip"></p>
+              <div id="pf-keep-awake-cmd-row" class="command-copy-row" hidden>
+                <code id="pf-keep-awake-cmd" class="command-code"></code>
+                <button type="button" id="pf-copy-cmd-btn" class="btn btn-secondary btn-sm">一键复制命令</button>
+              </div>
+            </div>
+          </article>
+
+          <!-- Warnings & Compliance Card -->
+          <article class="info-card info-card-full" aria-labelledby="pf-warn-title">
+            <div class="info-card-head">
+              <h2 id="pf-warn-title">安全提醒与合规边界</h2>
+              <span class="pill pill-amber">请务必阅读</span>
+            </div>
+            <ul id="pf-warnings-list" class="warnings-list"></ul>
+          </article>
+        </div>
+
+        <footer class="stage-footer">
+          <p id="preflight-gate-hint" class="helper-text"></p>
+          <div class="stage-footer-actions">
+            <button type="button" id="preflight-enter-btn" class="btn btn-primary" disabled>
+              我已了解设备要求，进入系统
+            </button>
+          </div>
+        </footer>
+      </div>
+    </section>
+
+    <!-- ==================== STAGE 2: MANUAL CAPTCHA LOGIN ==================== -->
+    <section id="login-view" class="stage-view stage-centered" aria-labelledby="login-heading" hidden>
+      <div class="stage-card login-card">
+        <header class="stage-header">
+          <div class="brand-lockup">
+            <span class="brand-mark" aria-hidden="true">云</span>
+            <div>
+              <h1 id="login-heading">登录云南大学教务选课系统</h1>
+              <p class="stage-subtitle">所有凭据仅留存本机 · 密码不写入浏览器存储 · 验证码人工输入</p>
+            </div>
+          </div>
+          <div class="stage-header-actions">
+            <span id="login-mode-badge" class="pill pill-slate">真实教务</span>
+            <button type="button" id="login-open-preflight-btn" class="btn btn-ghost btn-sm">设备体检</button>
+          </div>
+        </header>
+
+        <div id="login-readonly-note" class="inline-notice notice-warning" role="status" hidden>
+          当前为局域网只读模式。请在电脑本机（127.0.0.1）完成登录；本机登录后本页面将自动进入只读监控视图。
+        </div>
+
+        <div id="login-mock-hint" class="inline-notice notice-info" hidden>
+          当前处于本地离线模拟模式（<code>--mock</code>）：任意学号与密码均可登录，模拟验证码固定为 <strong class="mono-badge">1234</strong>。
+        </div>
+
+        <div id="login-error" class="inline-notice notice-danger" role="alert" hidden></div>
+
+        <form id="login-form" class="auth-form">
+          <div class="form-field">
+            <label for="login-student-code">学号</label>
+            <input
+              id="login-student-code"
+              name="student_code"
+              type="text"
+              autocomplete="username"
+              spellcheck="false"
+              autocapitalize="off"
+              autocorrect="off"
+              enterkeyhint="next"
+              placeholder="请输入云南大学学号"
+              required
+            >
+          </div>
+
+          <div class="form-field">
+            <label for="login-password">教务密码</label>
+            <div class="password-input-row">
+              <input
+                id="login-password"
+                name="password"
+                type="password"
+                autocomplete="current-password"
+                enterkeyhint="next"
+                placeholder="请输入选课系统密码（支持粘贴）"
+                required
+              >
+              <button
+                type="button"
+                id="login-toggle-password-btn"
+                class="btn btn-secondary btn-sm password-toggle"
+                aria-pressed="false"
+              >显示密码</button>
+            </div>
+          </div>
+
+          <div class="form-field">
+            <label for="login-captcha">官方图形验证码</label>
+            <div class="captcha-row">
+              <input
+                id="login-captcha"
+                name="verify_code"
+                type="text"
+                autocomplete="off"
+                spellcheck="false"
+                autocapitalize="off"
+                autocorrect="off"
+                enterkeyhint="done"
+                placeholder="输入右侧验证码"
+                required
+              >
+              <button
+                type="button"
+                id="login-captcha-img-btn"
+                class="captcha-image-btn"
+                title="点击刷新官方验证码"
+                aria-label="刷新官方登录验证码"
+              >
+                <img id="login-captcha-img" alt="官方登录验证码，点击刷新" hidden>
+                <span id="login-captcha-placeholder" class="captcha-placeholder">加载验证码…</span>
+              </button>
+              <button type="button" id="login-captcha-refresh-btn" class="btn btn-secondary btn-sm">
+                刷新验证码
+              </button>
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" id="login-submit-btn" class="btn btn-primary btn-block">
+              验证并登录教务系统
+            </button>
+          </div>
+        </form>
+
+        <p class="auth-footnote">
+          安全说明：登录期间请勿在其他浏览器同时打开教务选课页，否则单会话会被互踢失效。
+        </p>
+      </div>
+    </section>
+
+    <!-- ==================== STAGE 3: MAIN WORKBENCH ==================== -->
+    <div id="workbench-view" class="workbench-shell" hidden>
+      <!-- Sticky Top Status Bar -->
+      <header class="workbench-header">
+        <div class="wb-bar-primary">
+          <div class="wb-identity">
+            <span class="brand-mark brand-mark-sm" aria-hidden="true">云</span>
+            <div class="wb-identity-meta">
+              <div class="wb-title-row">
+                <h1 class="wb-title">云南大学选课助手</h1>
+                <span id="wb-mode-badge" class="pill pill-indigo" hidden>模拟演练</span>
+                <span id="wb-session-badge" class="pill pill-slate">未登录</span>
+              </div>
+              <div class="wb-student-meta">
+                <span id="wb-student-code" class="mono-text">—</span>
+                <span aria-hidden="true">·</span>
+                <span id="wb-campus-name">—</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="wb-batch-control">
+            <label for="batch-select" class="sr-only">当前选课轮次</label>
+            <select id="batch-select" class="batch-select" aria-label="切换选课轮次"></select>
+            <button type="button" id="refresh-batches-btn" class="btn btn-secondary btn-sm" title="从教务系统刷新轮次列表">
+              刷新轮次
+            </button>
+          </div>
+
+          <div class="wb-utility-actions">
+            <button
+              type="button"
+              id="sound-toggle-btn"
+              class="btn btn-ghost btn-sm"
+              aria-pressed="true"
+              title="抢课成功或会话过期时播放提示音"
+            >提示音：开</button>
+            <button type="button" id="open-settings-btn" class="btn btn-secondary btn-sm">轮询设置</button>
+            <button type="button" id="wb-open-preflight-btn" class="btn btn-ghost btn-sm">设备体检</button>
+            <button type="button" id="logout-btn" class="btn btn-ghost btn-sm btn-danger-text">退出登录</button>
+          </div>
+        </div>
+
+        <!-- Monitor Control Strip -->
+        <div class="wb-bar-monitor">
+          <div class="monitor-status-group">
+            <span id="monitor-state-pill" class="pill pill-slate">空闲</span>
+            <span class="monitor-stat">轮询 <strong id="monitor-cycles" class="mono-text">0</strong> 轮</span>
+            <span class="monitor-stat">监控中 <strong id="monitor-active-count" class="mono-text">0</strong> 门</span>
+            <span class="monitor-stat">已抢到 <strong id="monitor-confirmed-count" class="mono-text">0</strong> 门</span>
+            <span id="monitor-interval-display" class="monitor-stat muted-text">间隔 10–18s</span>
+            <span id="monitor-backoff-badge" class="pill pill-amber" hidden></span>
+          </div>
+          <div class="monitor-cta-group">
+            <span id="monitor-pause-reason" class="monitor-reason" hidden></span>
+            <button type="button" id="monitor-primary-btn" class="btn btn-primary btn-sm">开始监控</button>
+          </div>
+        </div>
+
+        <!-- Mock Simulation Toolbar (visible ONLY in --mock mode & non-readonly) -->
+        <div id="mock-toolbar" class="wb-bar-mock" hidden>
+          <span class="mock-label">离线模拟控制台 (--mock)</span>
+          <label for="mock-course-select" class="sr-only">选择模拟目标教学班</label>
+          <select id="mock-course-select" class="mock-select"></select>
+          <button type="button" id="mock-release-btn" class="btn btn-secondary btn-xs">放 1 个余量</button>
+          <button type="button" id="mock-ghost-btn" class="btn btn-secondary btn-xs">切换幽灵余量</button>
+          <button type="button" id="mock-expire-btn" class="btn btn-secondary btn-xs">模拟过期 (401)</button>
+          <button type="button" id="mock-ratelimit-btn" class="btn btn-secondary btn-xs">模拟限流 (3×403)</button>
+          <button type="button" id="mock-switch-batch-btn" class="btn btn-secondary btn-xs">模拟切换新轮次</button>
+          <button type="button" id="mock-refresh-btn" class="btn btn-ghost btn-xs">刷新模拟状态</button>
+        </div>
+      </header>
+
+      <!-- Main 2-column Workspace (Tabs Left + Live SSE Log Drawer Right) -->
+      <div class="workbench-body">
+        <main class="workbench-main">
+          <!-- Accessible Tablist -->
+          <div class="tabs-bar" role="tablist" aria-label="选课助手功能区">
+            <button type="button" role="tab" id="tab-search" class="tab-btn" aria-selected="true" tabindex="0">
+              <span>查课添加</span>
+            </button>
+            <button type="button" role="tab" id="tab-watch" class="tab-btn" aria-selected="false" tabindex="-1">
+              <span>待抢清单</span>
+              <span id="tab-watch-count" class="tab-badge mono-text">0</span>
+            </button>
+            <button type="button" role="tab" id="tab-selected" class="tab-btn" aria-selected="false" tabindex="-1">
+              <span>已选课程与课表</span>
+              <span id="tab-selected-count" class="tab-badge mono-text">0</span>
+            </button>
+          </div>
+
+          <!-- TAB 1: COURSE SEARCH -->
+          <section id="panel-search" role="tabpanel" aria-labelledby="tab-search" class="tab-panel">
+            <div class="panel-card">
+              <div class="search-controls">
+                <div class="category-pills" role="group" aria-label="选择课程类别">
+                  <button type="button" class="cat-pill" data-course-type="TJKC" aria-pressed="true">推荐课程</button>
+                  <button type="button" class="cat-pill" data-course-type="FANKC" aria-pressed="false">主修课程</button>
+                  <button type="button" class="cat-pill" data-course-type="FAWKC" aria-pressed="false">跨专业课程</button>
+                  <button type="button" class="cat-pill" data-course-type="XGXK" aria-pressed="false">通识素选</button>
+                  <button type="button" class="cat-pill" data-course-type="TYKC" aria-pressed="false">体育课程</button>
+                </div>
+
+                <form id="search-form" class="search-form">
+                  <label for="search-keyword" class="sr-only">搜索课程名称、课号或教师</label>
+                  <input
+                    id="search-keyword"
+                    name="keyword"
+                    type="search"
+                    enterkeyhint="search"
+                    placeholder="输入课程名称、课程号或教师姓名（留空查当前类别）"
+                  >
+                  <button type="submit" id="search-submit-btn" class="btn btn-primary btn-sm">查询课程</button>
+                </form>
+              </div>
+
+              <div class="panel-meta-row">
+                <span id="search-summary" class="helper-text">选择课程类别并点击「查询课程」检索教务开课列表。</span>
+                <div class="pagination-controls">
+                  <button type="button" id="search-prev-btn" class="btn btn-secondary btn-sm" disabled>上一页</button>
+                  <span id="search-page-indicator" class="mono-badge">第 1 页</span>
+                  <button type="button" id="search-next-btn" class="btn btn-secondary btn-sm" disabled>下一页</button>
+                </div>
+              </div>
+
+              <div id="search-error" class="inline-notice notice-danger" role="alert" hidden></div>
+
+              <div tabindex="0" role="region" aria-labelledby="search-table-caption" class="table-wrapper">
+                <table class="data-table">
+                  <caption id="search-table-caption" class="sr-only">教务开课查询结果</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">课程名称 / 编号</th>
+                      <th scope="col">授课教师</th>
+                      <th scope="col">时间地点 / 学分</th>
+                      <th scope="col">余量 / 容量</th>
+                      <th scope="col">时间冲突</th>
+                      <th scope="col">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="search-tbody">
+                    <tr class="empty-row">
+                      <td colspan="6">点击「查询课程」获取可选教学班</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- TAB 2: WATCH LIST -->
+          <section id="panel-watch" role="tabpanel" aria-labelledby="tab-watch" class="tab-panel" hidden>
+            <div class="panel-card">
+              <div id="stale-batch-banner" class="inline-notice notice-warning" role="status" hidden>
+                <strong>检测到旧批次待抢课程：</strong>
+                <span id="stale-batch-text"></span>
+              </div>
+
+              <div class="panel-meta-row">
+                <div class="watch-summary-pills">
+                  <span class="pill pill-amber">监控中 <strong id="watch-stat-watching" class="mono-text">0</strong></span>
+                  <span class="pill pill-emerald">已抢到 <strong id="watch-stat-confirmed" class="mono-text">0</strong></span>
+                  <span class="pill pill-slate">同组已停 <strong id="watch-stat-retired" class="mono-text">0</strong></span>
+                  <span class="pill pill-rose">不可选 <strong id="watch-stat-blocked" class="mono-text">0</strong></span>
+                  <span class="pill pill-slate">旧批次 <strong id="watch-stat-stale" class="mono-text">0</strong></span>
+                </div>
+                <button type="button" id="watch-refresh-btn" class="btn btn-secondary btn-sm">刷新待抢清单</button>
+              </div>
+
+              <div tabindex="0" role="region" aria-labelledby="watch-table-caption" class="table-wrapper">
+                <table class="data-table">
+                  <caption id="watch-table-caption" class="sr-only">待抢课程监控清单</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">课程名称 / 类别</th>
+                      <th scope="col">教师 / 地点</th>
+                      <th scope="col">互斥组</th>
+                      <th scope="col">最新余量</th>
+                      <th scope="col">状态</th>
+                      <th scope="col">教务反馈</th>
+                      <th scope="col">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="watch-tbody">
+                    <tr class="empty-row">
+                      <td colspan="7">暂无待抢课程，请前往「查课添加」选择目标教学班。</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- TAB 3: SELECTED COURSES & TIMETABLE -->
+          <section id="panel-selected" role="tabpanel" aria-labelledby="tab-selected" class="tab-panel" hidden>
+            <div class="panel-card">
+              <div class="panel-meta-row">
+                <div class="selected-summary">
+                  <h2 class="section-heading">权威已选课程</h2>
+                  <span id="selected-credits-badge" class="pill pill-emerald">总学分 0.0</span>
+                </div>
+                <button type="button" id="selected-refresh-btn" class="btn btn-secondary btn-sm">刷新已选与课表</button>
+              </div>
+
+              <div id="selected-error" class="inline-notice notice-danger" role="alert" hidden></div>
+
+              <div tabindex="0" role="region" aria-labelledby="selected-table-caption" class="table-wrapper">
+                <table class="data-table">
+                  <caption id="selected-table-caption" class="sr-only">教务权威已选课程列表</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">课程名称</th>
+                      <th scope="col">授课教师</th>
+                      <th scope="col">类别 / 校区</th>
+                      <th scope="col">上课时间地点</th>
+                      <th scope="col">学分</th>
+                      <th scope="col">冲突提示</th>
+                    </tr>
+                  </thead>
+                  <tbody id="selected-tbody">
+                    <tr class="empty-row">
+                      <td colspan="6">正在加载已选课程…</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="timetable-section">
+                <div class="panel-meta-row">
+                  <h2 class="section-heading">本周课表（只读）</h2>
+                  <span id="timetable-meta" class="helper-text">来自教务系统 teachingTime.do</span>
+                </div>
+                <div tabindex="0" role="region" aria-label="本周课表网格" class="timetable-wrapper">
+                  <table class="timetable-grid" id="timetable-grid">
+                    <thead>
+                      <tr>
+                        <th scope="col" class="tt-col-sec">节次</th>
+                        <th scope="col">周一</th>
+                        <th scope="col">周二</th>
+                        <th scope="col">周三</th>
+                        <th scope="col">周四</th>
+                        <th scope="col">周五</th>
+                        <th scope="col">周六</th>
+                        <th scope="col">周日</th>
+                      </tr>
+                    </thead>
+                    <tbody id="timetable-tbody"></tbody>
+                  </table>
+                </div>
+
+                <div id="unarranged-section" class="unarranged-box" hidden>
+                  <h3 class="subsection-heading">未排课表时间课程</h3>
+                  <ul id="unarranged-list" class="unarranged-list"></ul>
+                </div>
+              </div>
+            </div>
+          </section>
+        </main>
+
+        <!-- Live SSE Event & Audit Log Drawer -->
+        <aside class="log-drawer" aria-labelledby="log-drawer-title">
+          <div class="log-drawer-header">
+            <div class="log-title-row">
+              <h2 id="log-drawer-title">实时动态与审计日志</h2>
+              <span id="sse-status-pill" class="sse-pill sse-connecting">
+                <span class="sse-dot" aria-hidden="true"></span>
+                <span id="sse-status-text">连接中…</span>
+              </span>
+            </div>
+            <div class="log-controls">
+              <div class="log-filter-group" role="group" aria-label="按日志级别筛选">
+                <button type="button" class="filter-chip" data-log-level="ALL" aria-pressed="true">全部</button>
+                <button type="button" class="filter-chip" data-log-level="INFO" aria-pressed="false">信息</button>
+                <button type="button" class="filter-chip" data-log-level="WARN" aria-pressed="false">警告</button>
+                <button type="button" class="filter-chip" data-log-level="ERROR" aria-pressed="false">错误</button>
+              </div>
+              <button type="button" id="logs-refresh-btn" class="btn btn-ghost btn-xs">刷新</button>
+            </div>
+          </div>
+          <ol id="logs-list" class="logs-list" aria-live="off"></ol>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 1: LAN PIN UNLOCK ==================== -->
+  <dialog id="lan-pin-dialog" closedby="none" aria-labelledby="lan-pin-title" class="app-dialog">
+    <h1 id="lan-pin-title" class="dialog-title">输入局域网访问 PIN</h1>
+    <p class="dialog-desc">
+      当前服务运行在局域网模式。请查看电脑启动终端中显示的一次性 6 位数字 PIN 码。
+    </p>
+    <div id="lan-pin-error" class="inline-notice notice-danger" role="alert" hidden></div>
+    <form id="lan-pin-form" class="dialog-form">
+      <div class="form-field">
+        <label for="lan-pin-input">6 位数字 PIN 码</label>
+        <input
+          id="lan-pin-input"
+          name="pin"
+          type="text"
+          inputmode="numeric"
+          autocomplete="one-time-code"
+          maxlength="6"
+          pattern="[0-9]{6}"
+          enterkeyhint="done"
+          placeholder="例如 123456"
+          autofocus
+          required
+        >
+      </div>
+      <div class="dialog-actions">
+        <button type="submit" id="lan-pin-submit-btn" class="btn btn-primary btn-block">验证 PIN 并进入</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ==================== MODAL 2: MANUAL CAPTCHA RE-LOGIN ==================== -->
+  <dialog id="relogin-dialog" aria-labelledby="relogin-title" class="app-dialog">
+    <div class="dialog-header">
+      <h1 id="relogin-title" class="dialog-title">会话已过期，请重新登录</h1>
+      <button type="button" id="relogin-close-btn" class="btn btn-ghost btn-xs" aria-label="关闭弹窗">关闭</button>
+    </div>
+    <p class="dialog-desc">
+      教务系统已提示登录失效，后台监控已自动暂停保护账号。请重新输入密码与官方验证码以立即恢复监控。
+    </p>
+    <div id="relogin-error" class="inline-notice notice-danger" role="alert" hidden></div>
+    <form id="relogin-form" class="dialog-form">
+      <div class="form-field">
+        <label for="relogin-student-code">学号</label>
+        <input
+          id="relogin-student-code"
+          name="student_code"
+          type="text"
+          autocomplete="username"
+          spellcheck="false"
+          autocapitalize="off"
+          autocorrect="off"
+          enterkeyhint="next"
+          required
+        >
+      </div>
+
+      <div class="form-field">
+        <label for="relogin-password">教务密码</label>
+        <div class="password-input-row">
+          <input
+            id="relogin-password"
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            enterkeyhint="next"
+            placeholder="请输入教务密码（支持粘贴）"
+            autofocus
+            required
+          >
+          <button
+            type="button"
+            id="relogin-toggle-password-btn"
+            class="btn btn-secondary btn-sm password-toggle"
+            aria-pressed="false"
+          >显示密码</button>
+        </div>
+      </div>
+
+      <div class="form-field">
+        <label for="relogin-captcha">官方图形验证码</label>
+        <div class="captcha-row">
+          <input
+            id="relogin-captcha"
+            name="verify_code"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            autocapitalize="off"
+            autocorrect="off"
+            enterkeyhint="done"
+            placeholder="输入右侧验证码"
+            required
+          >
+          <button
+            type="button"
+            id="relogin-captcha-img-btn"
+            class="captcha-image-btn"
+            title="点击刷新官方验证码"
+            aria-label="刷新重新登录验证码"
+          >
+            <img id="relogin-captcha-img" alt="官方登录验证码，点击刷新" hidden>
+            <span id="relogin-captcha-placeholder" class="captcha-placeholder">加载验证码…</span>
+          </button>
+          <button type="button" id="relogin-captcha-refresh-btn" class="btn btn-secondary btn-sm">
+            刷新验证码
+          </button>
+        </div>
+      </div>
+
+      <div class="dialog-actions">
+        <button type="submit" id="relogin-submit-btn" class="btn btn-primary btn-block">
+          重新登录并恢复监控
+        </button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ==================== MODAL 3: ADD TO WATCH (CONFLICT GROUP) ==================== -->
+  <dialog id="watch-add-dialog" closedby="any" aria-labelledby="watch-add-title" class="app-dialog">
+    <div class="dialog-header">
+      <h1 id="watch-add-title" class="dialog-title">加入待抢清单</h1>
+      <button type="button" id="watch-add-cancel-x" class="btn btn-ghost btn-xs" aria-label="关闭弹窗">关闭</button>
+    </div>
+
+    <div class="watch-preview-card">
+      <p id="watch-add-course-name" class="preview-title"></p>
+      <p id="watch-add-course-meta" class="preview-meta"></p>
+      <p id="watch-add-conflict-warn" class="inline-notice notice-danger" hidden></p>
+    </div>
+
+    <form id="watch-add-form" class="dialog-form">
+      <div class="form-field">
+        <label for="watch-conflict-group">互斥备选组名称（可选）</label>
+        <input
+          id="watch-conflict-group"
+          name="conflict_group_id"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          enterkeyhint="done"
+          list="existing-conflict-groups"
+          placeholder="例如：周一3-4节 或 素选备选组（留空表示独立抢课）"
+          autofocus
+        >
+        <datalist id="existing-conflict-groups"></datalist>
+        <p class="helper-text">
+          同一互斥组内任意 1 门课程核实抢到后，同组其余备选教学班将自动停止监控，绝不退课。
+        </p>
+      </div>
+      <div class="dialog-actions dialog-actions-split">
+        <button type="button" id="watch-add-cancel-btn" class="btn btn-secondary">取消</button>
+        <button type="submit" id="watch-add-confirm-btn" class="btn btn-primary">确认加入待抢</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ==================== MODAL 4: POLLING SETTINGS ==================== -->
+  <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-title" class="app-dialog">
+    <div class="dialog-header">
+      <h1 id="settings-title" class="dialog-title">轮询节奏与礼貌限速设置</h1>
+      <button type="button" id="settings-close-x" class="btn btn-ghost btn-xs" aria-label="关闭弹窗">关闭</button>
+    </div>
+    <p class="dialog-desc">
+      每轮监控结束后会按以下区间随机抖动等待，保护账号与教务系统稳定运行。
+    </p>
+    <div id="settings-error" class="inline-notice notice-danger" role="alert" hidden></div>
+    <form id="settings-form" class="dialog-form">
+      <div class="form-grid-2">
+        <div class="form-field">
+          <label for="settings-min-sec">最短轮询间隔（秒，5–120）</label>
+          <input
+            id="settings-min-sec"
+            name="poll_interval_min_sec"
+            type="number"
+            min="5"
+            max="120"
+            step="0.5"
+            required
+          >
+        </div>
+        <div class="form-field">
+          <label for="settings-max-sec">最长轮询间隔（秒，最短值–300）</label>
+          <input
+            id="settings-max-sec"
+            name="poll_interval_max_sec"
+            type="number"
+            min="5"
+            max="300"
+            step="0.5"
+            required
+          >
+        </div>
+      </div>
+
+      <dl class="kv-list kv-compact">
+        <div class="kv-row">
+          <dt>全局请求最小间隔（不可绕过）</dt>
+          <dd><span id="settings-min-gap" class="mono-badge">2.0s</span></dd>
+        </div>
+        <div class="kv-row">
+          <dt>后台空闲心跳周期</dt>
+          <dd><span id="settings-heartbeat" class="mono-badge">60.0s</span></dd>
+        </div>
+      </dl>
+
+      <div class="dialog-actions dialog-actions-split">
+        <button type="button" id="settings-cancel-btn" class="btn btn-secondary">取消</button>
+        <button type="submit" id="settings-save-btn" class="btn btn-primary">保存设置</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
