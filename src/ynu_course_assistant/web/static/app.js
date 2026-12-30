@@ -80,6 +80,7 @@ const state = {
   selectedLoading: false,
   selectedReloadPending: false,
   selectedSeq: 0,
+  selectedActiveSeq: 0,
   searchSeq: 0,
   mockState: null,
   loginChallengeId: "",
@@ -928,7 +929,9 @@ async function handleReloginSubmit(event) {
 
 function clearWorkbenchSessionData() {
   state.selectedSeq += 1;
+  state.selectedReloadPending = false;
   state.searchSeq += 1;
+  $("search-submit-btn").disabled = false;
   state.selectedCourses = [];
   state.totalCredits = 0;
   state.timetable = { arranged: [], unarranged: [] };
@@ -1471,7 +1474,6 @@ async function runCourseSearch(pageNumber) {
   const submitBtn = $("search-submit-btn");
   const prevBtn = $("search-prev-btn");
   const nextBtn = $("search-next-btn");
-  state.search.keyword = $("search-keyword").value.trim();
   const seq = ++state.searchSeq;
 
   submitBtn.disabled = true;
@@ -1977,12 +1979,15 @@ async function handleWatchDelete(item) {
 
 async function loadSelectedAndTimetable({ silent = false, force = false } = {}) {
   if (state.selectedLoading) {
-    if (force) state.selectedReloadPending = true;
+    if (force || (!state.selectedLoaded && state.selectedActiveSeq !== state.selectedSeq)) {
+      state.selectedReloadPending = true;
+    }
     return;
   }
   state.selectedLoading = true;
   state.selectedReloadPending = false;
   const seq = ++state.selectedSeq;
+  state.selectedActiveSeq = seq;
   const refreshBtn = $("selected-refresh-btn");
   refreshBtn.disabled = true;
   if (!silent) showInlineNotice("selected-error", "");
@@ -2356,6 +2361,8 @@ function connectSse() {
     );
 
     if (snap.state === "ACTIVE") {
+      const reloginDialog = $("relogin-dialog");
+      if (reloginDialog.open) reloginDialog.close();
       if (state.stage === "login" && isPreflightAcknowledged()) {
         enterWorkbench();
       } else if (state.stage === "workbench" && batchChanged) {
@@ -2387,6 +2394,10 @@ function connectSse() {
     setSseIndicator("connected", "实时已连");
 
     const prevBatchCode = state.session ? state.session.batch_code : "";
+    if (payload.session) {
+      state.session = payload.session;
+      renderSessionBar();
+    }
     if (payload.monitor) {
       state.monitor = payload.monitor;
       renderMonitorBar();
@@ -2402,8 +2413,6 @@ function connectSse() {
       renderMonitorBar();
     }
     if (payload.session) {
-      state.session = payload.session;
-      renderSessionBar();
       handleSessionTransition(payload.session, prevBatchCode, { fromSnapshot: true });
     }
     scheduleLogsRefresh();
