@@ -1,0 +1,755 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from ynu_course_assistant.cli import build_parser, config_from_args, format_startup_banner
+from ynu_course_assistant.config import AppConfig
+from ynu_course_assistant.engine.rate_limiter import Priority, RateLimiter
+from ynu_course_assistant.mock_server import VALID_MOCK_CAPTCHA
+from ynu_course_assistant.storage.db import WatchStatus
+from ynu_course_assistant.web import create_app
+
+
+class _RecordingRateLimiter(RateLimiter):
+    """Deterministic RateLimiter subclass that records acquire calls without wall-clock sleeps."""
+
+    def __init__(self) -> None:
+        self._now = 100.0
+        self.acquire_log: list[tuple[Priority, float]] = []
+        self.sleep_log: list[float] = []
+        super().__init__(
+            poll_interval_min_sec=10.0,
+            poll_interval_max_sec=18.0,
+            min_request_gap_sec=2.0,
+            clock=self._clock_now,
+            sleeper=self._fake_sleep,
+        )
+
+    def _clock_now(self) -> float:
+        return self._now
+
+    async def _fake_sleep(self, seconds: float) -> None:
+        self.sleep_log.append(seconds)
+        self._now += seconds
+        await asyncio.sleep(0)
+
+    async def acquire(
+        self,
+        priority: Priority = "monitor",
+        cancel_event: asyncio.Event | None = None,
+    ) -> None:
+        await super().acquire(priority=priority, cancel_event=cancel_event)
+        self.acquire_log.append((priority, self._now))
+
+
+@asynccontextmanager
+async def _running_app(
+    config: AppConfig,
+    *,
+    lan_pin: str | None = None,
+    rate_limiter: RateLimiter | None = None,
+    security_clock: Any | None = None,
+    sse_keepalive_sec: float = 15.0,
+) -> AsyncIterator[Any]:
+    kwargs: dict[str, Any] = {
+        "lan_pin": lan_pin,
+        "rate_limiter": rate_limiter,
+        "monitor_verify_interval_sec": 0.0,
+        "sse_keepalive_sec": sse_keepalive_sec,
+    }
+    if security_clock is not None:
+        kwargs["security_clock"] = security_clock
+    app = create_app(config, **kwargs)
+    async with app.router.lifespan_context(app):
+        yield app
+
+
+def _make_client(
+    app: Any,
+    *,
+    client_ip: str = "127.0.0.1",
+    base_url: str = "http://127.0.0.1:8765",
+) -> httpx.AsyncClient:
+    transport = httpx.ASGITransport(app=app, client=(client_ip, 54321))
+    return httpx.AsyncClient(transport=transport, base_url=base_url)
+
+
+async def _login_via_api(
+    client: httpx.AsyncClient,
+    *,
+    student_code: str = "20231001001",
+    password: str = "SecretPass!2026",
+) -> dict[str, Any]:
+    captcha_resp = await client.post("/api/auth/captcha")
+    assert captcha_resp.status_code == 200
+    captcha_data = captcha_resp.json()
+    assert captcha_data["challenge_id"]
+    assert captcha_data["image_data_url"].startswith("data:image/")
+
+    login_resp = await client.post(
+        "/api/auth/login",
+        json={
+            "challenge_id": captcha_data["challenge_id"],
+            "student_code": student_code,
+            "password": password,
+            "verify_code": VALID_MOCK_CAPTCHA,
+        },
+    )
+    assert login_resp.status_code == 200
+    data: dict[str, Any] = login_resp.json()
+    return data
+
+
+async def test_local_mode_blocks_non_loopback_host_header(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    config = AppConfig(data_dir=tmp_data_dir, mock=True, lan=False, lan_readonly=False)
+    async with (
+        _running_app(config, rate_limiter=_RecordingRateLimiter()) as app,
+        _make_client(app) as client,
+    ):
+        ok_ip = await client.get("/api/auth/status", headers={"Host": "127.0.0.1:8765"})
+        assert ok_ip.status_code == 200
+
+        ok_localhost = await client.get(
+            "/api/auth/status",
+            headers={"Host": "localhost:8765"},
+        )
+        assert ok_localhost.status_code == 200
+
+        ok_ipv6 = await client.get("/api/auth/status", headers={"Host": "[::1]:8765"})
+        assert ok_ipv6.status_code == 200
+
+        ok_root = await client.get("/", headers={"Host": "localhost:8765"})
+        assert ok_root.status_code == 200
+
+        blocked = await client.get(
+            "/api/auth/status",
+            headers={"Host": "evil.example.com"},
+        )
+        assert blocked.status_code == 403
+
+        blocked_port = await client.get(
+            "/api/auth/status",
+            headers={"Host": "evil.example.com:8765"},
+        )
+        assert blocked_port.status_code == 403
+
+        blocked_root = await client.get("/", headers={"Host": "localhost.evil.com:8765"})
+        assert blocked_root.status_code == 403
+
+
+async def test_lan_mode_pin_auth_and_5_failure_lockout(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    now = [1000.0]
+
+    def fake_clock() -> float:
+        return now[0]
+
+    config = AppConfig(data_dir=tmp_data_dir, mock=True, lan=True, lan_readonly=False)
+    async with _running_app(
+        config,
+        lan_pin="654321",
+        rate_limiter=_RecordingRateLimiter(),
+        security_clock=fake_clock,
+    ) as app:
+        assert app.state.runtime.security.pin == "654321"
+
+        # Loopback client passes without LAN cookie.
+        async with _make_client(app, client_ip="127.0.0.1") as local_client:
+            local_resp = await local_client.get("/api/auth/status")
+            assert local_resp.status_code == 200
+
+        # Non-loopback client IP 192.168.1.50
+        async with _make_client(
+            app,
+            client_ip="192.168.1.50",
+            base_url="http://192.168.1.10:8765",
+        ) as remote_a:
+            # Static index & lan-auth status are accessible before PIN auth,
+            # and status NEVER leaks the PIN.
+            root_resp = await remote_a.get("/")
+            assert root_resp.status_code == 200
+            assert "654321" not in root_resp.text
+
+            status_resp = await remote_a.get("/api/lan-auth/status")
+            assert status_resp.status_code == 200
+            status_body = status_resp.json()
+            assert status_body == {
+                "lan_enabled": True,
+                "lan_readonly": False,
+                "is_loopback": False,
+                "authenticated": False,
+            }
+            assert "654321" not in status_resp.text
+
+            # Spoofing X-Forwarded-For: 127.0.0.1 MUST NOT bypass LAN PIN auth!
+            spoofed = await remote_a.get(
+                "/api/auth/status",
+                headers={"X-Forwarded-For": "127.0.0.1"},
+            )
+            assert spoofed.status_code == 401
+
+            # Unauthenticated /api/* and /_mock/* are rejected with 401.
+            unauth = await remote_a.get("/api/auth/status")
+            assert unauth.status_code == 401
+            unauth_mock = await remote_a.get("/_mock/state")
+            assert unauth_mock.status_code == 401
+
+            # 5 consecutive wrong PIN attempts trigger 300s lockout.
+            statuses: list[int] = []
+            for _ in range(5):
+                bad = await remote_a.post("/api/lan-auth", json={"pin": "000000"})
+                statuses.append(bad.status_code)
+            assert statuses[:4] == [401, 401, 401, 401]
+            assert statuses[4] in {401, 429}
+
+            # 6th attempt MUST return 429 with Retry-After EVEN WITH CORRECT PIN!
+            locked = await remote_a.post("/api/lan-auth", json={"pin": "654321"})
+            assert locked.status_code == 429
+            retry_after = int(locked.headers["Retry-After"])
+            assert 1 <= retry_after <= 300
+            assert "654321" not in locked.text
+
+            # Still rejected before 300s elapses.
+            now[0] += 299.0
+            still_locked = await remote_a.post("/api/lan-auth", json={"pin": "654321"})
+            assert still_locked.status_code == 429
+
+        # Fresh IP 192.168.1.51 is NOT locked out and authenticates cleanly.
+        async with _make_client(
+            app,
+            client_ip="192.168.1.51",
+            base_url="http://192.168.1.10:8765",
+        ) as remote_b:
+            ok_auth = await remote_b.post("/api/lan-auth", json={"pin": "654321"})
+            assert ok_auth.status_code == 200
+            assert "654321" not in ok_auth.text
+            set_cookie = ok_auth.headers.get("set-cookie", "")
+            assert "ynu_lan_session=" in set_cookie
+            assert "httponly" in set_cookie.lower()
+            assert "samesite=strict" in set_cookie.lower()
+
+            authed_status = await remote_b.get("/api/lan-auth/status")
+            assert authed_status.status_code == 200
+            assert authed_status.json()["authenticated"] is True
+            assert "654321" not in authed_status.text
+
+            api_ok = await remote_b.get("/api/auth/status")
+            assert api_ok.status_code == 200
+
+        # Once 300s lockout finishes, 192.168.1.50 can authenticate again.
+        now[0] += 2.0
+        async with _make_client(
+            app,
+            client_ip="192.168.1.50",
+            base_url="http://192.168.1.10:8765",
+        ) as remote_a_after:
+            unlocked = await remote_a_after.post("/api/lan-auth", json={"pin": "654321"})
+            assert unlocked.status_code == 200
+
+
+async def test_lan_readonly_blocks_remote_login_but_allows_status_view(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    config = AppConfig(data_dir=tmp_data_dir, mock=True, lan_readonly=True)
+    assert config.lan is True
+    assert config.lan_readonly is True
+
+    async with _running_app(
+        config,
+        lan_pin="246810",
+        rate_limiter=_RecordingRateLimiter(),
+    ) as app:
+        # Loopback client CAN still log in and create watch items in --lan-readonly mode.
+        async with _make_client(app, client_ip="127.0.0.1") as local_client:
+            snap = await _login_via_api(local_client)
+            assert snap["state"] == "ACTIVE"
+
+        async with _make_client(
+            app,
+            client_ip="192.168.1.88",
+            base_url="http://192.168.1.10:8765",
+        ) as remote:
+            # Must authenticate with PIN first.
+            assert (await remote.get("/api/watch")).status_code == 401
+            assert (await remote.post("/api/auth/login", json={})).status_code == 401
+
+            auth_resp = await remote.post("/api/lan-auth", json={"pin": "246810"})
+            assert auth_resp.status_code == 200
+
+            # GET read endpoints succeed once PIN-authenticated.
+            for path in (
+                "/api/preflight",
+                "/api/auth/status",
+                "/api/batches",
+                "/api/watch",
+                "/api/monitor/status",
+                "/api/logs",
+                "/api/settings",
+                "/api/courses/selected",
+            ):
+                resp = await remote.get(path)
+                assert resp.status_code == 200, (
+                    f"Expected 200 on GET {path}, got {resp.status_code}"
+                )
+
+            # Remote write & login endpoints AND /_mock/* are rejected with 403!
+            forbidden_calls = [
+                remote.post("/api/auth/captcha"),
+                remote.post(
+                    "/api/auth/login",
+                    json={
+                        "challenge_id": "fake",
+                        "student_code": "20231001001",
+                        "password": "SecretPass!2026",
+                        "verify_code": VALID_MOCK_CAPTCHA,
+                    },
+                ),
+                remote.post("/api/auth/logout"),
+                remote.post("/api/batches/select", json={"batch_code": "2026-2027-1-ROUND2"}),
+                remote.post(
+                    "/api/watch",
+                    json={
+                        "teaching_class_id": "TC_XGXK_001",
+                        "course_name": "云南民族文化赏析",
+                        "course_type_code": "XGXK",
+                    },
+                ),
+                remote.delete("/api/watch/1"),
+                remote.post("/api/watch/1/retry"),
+                remote.post("/api/monitor/start"),
+                remote.post("/api/monitor/pause"),
+                remote.post("/api/monitor/resume"),
+                remote.patch(
+                    "/api/settings",
+                    json={"poll_interval_min_sec": 8.0, "poll_interval_max_sec": 15.0},
+                ),
+                remote.get("/_mock/state"),
+                remote.post("/_mock/expire-session"),
+            ]
+            for coro in forbidden_calls:
+                resp = await coro
+                assert resp.status_code == 403
+                assert "只读模式" in resp.json()["detail"]
+
+
+async def test_full_api_workflow_never_leaks_tokens_or_passwords(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    secret_password = "SecretPass!2026"
+    limiter = _RecordingRateLimiter()
+    config = AppConfig(data_dir=tmp_data_dir, mock=True, lan=False)
+
+    all_response_texts: list[str] = []
+
+    async with _running_app(config, rate_limiter=limiter) as app, _make_client(app) as client:
+        # 1. Preflight
+        preflight_resp = await client.get("/api/preflight")
+        assert preflight_resp.status_code == 200
+        all_response_texts.append(preflight_resp.text)
+        assert preflight_resp.json()["ready_for_login"] is True
+        assert preflight_resp.json()["mode"] == "mock"
+
+        # 2. Malformed login 422 must NOT echo submitted password.
+        malformed_login = await client.post(
+            "/api/auth/login",
+            json={"student_code": "20231001001", "password": secret_password},
+        )
+        assert malformed_login.status_code == 422
+        all_response_texts.append(malformed_login.text)
+        assert secret_password not in malformed_login.text
+
+        # 3. Captcha + Login
+        captcha_resp = await client.post("/api/auth/captcha")
+        assert captcha_resp.status_code == 200
+        all_response_texts.append(captcha_resp.text)
+        challenge_id = captcha_resp.json()["challenge_id"]
+
+        login_resp = await client.post(
+            "/api/auth/login",
+            json={
+                "challenge_id": challenge_id,
+                "student_code": "20231001001",
+                "password": secret_password,
+                "verify_code": VALID_MOCK_CAPTCHA,
+            },
+        )
+        assert login_resp.status_code == 200
+        all_response_texts.append(login_resp.text)
+        login_data = login_resp.json()
+        assert login_data["state"] == "ACTIVE"
+        assert login_data["batch_code"] == "2026-2027-1-ROUND2"
+
+        # Capture actual upstream secrets from mock state to prove ZERO leakage.
+        mock_state = app.state.runtime.mock_state
+        assert mock_state is not None
+        assert len(mock_state.active_sessions) == 1
+        active_session = next(iter(mock_state.active_sessions.values()))
+        secret_values = [
+            secret_password,
+            active_session.token,
+            active_session.cookie_weu,
+            active_session.cookie_jsessionid,
+        ]
+        assert all(secret_values)
+
+        # 4. Courses search
+        search_resp = await client.get(
+            "/api/courses/search",
+            params={"course_type": "public", "keyword": "云南", "page": 0, "page_size": 50},
+        )
+        assert search_resp.status_code == 200
+        all_response_texts.append(search_resp.text)
+        search_data = search_resp.json()
+        assert len(search_data["items"]) >= 1
+        assert search_data["items"][0]["teaching_class_id"] == "TC_XGXK_001"
+
+        # 5. Selected courses
+        selected_resp = await client.get("/api/courses/selected")
+        assert selected_resp.status_code == 200
+        all_response_texts.append(selected_resp.text)
+        selected_data = selected_resp.json()
+        assert len(selected_data["items"]) >= 1
+        assert selected_data["total_credits"] == pytest.approx(5.0)
+
+        # 6. Timetable: verify BOTH teachingTime.do and noArranged.do are paced by >= 2.0s!
+        acquires_before = len(limiter.acquire_log)
+        timetable_resp = await client.get("/api/courses/timetable")
+        assert timetable_resp.status_code == 200
+        all_response_texts.append(timetable_resp.text)
+        timetable_data = timetable_resp.json()
+        assert len(timetable_data["arranged"]) >= 1
+        assert len(timetable_data["unarranged"]) >= 1
+
+        timetable_acquires = limiter.acquire_log[acquires_before:]
+        assert len(timetable_acquires) == 2
+        assert timetable_acquires[0][0] == "interactive"
+        assert timetable_acquires[1][0] == "interactive"
+        assert timetable_acquires[1][1] - timetable_acquires[0][1] >= 2.0
+
+        # 7. Batches refresh & select
+        batches_resp = await client.get("/api/batches", params={"refresh": "true"})
+        assert batches_resp.status_code == 200
+        all_response_texts.append(batches_resp.text)
+        assert len(batches_resp.json()["available_batches"]) == 2
+
+        # 8. Watch item CRUD + retry
+        watch_create = await client.post(
+            "/api/watch",
+            json={
+                "teaching_class_id": "TC_XGXK_001",
+                "course_number": "GE101",
+                "course_name": "云南民族文化赏析",
+                "teacher_name": "周琳",
+                "course_type_code": "public",
+                "teaching_place": "呈贡校区 文汇楼1201",
+                "credit": "2.0",
+            },
+        )
+        assert watch_create.status_code == 201
+        all_response_texts.append(watch_create.text)
+        watch_item = watch_create.json()
+        assert watch_item["course_type_code"] == "XGXK"
+        assert watch_item["batch_code"] == "2026-2027-1-ROUND2"
+        assert watch_item["status"] == "WATCHING"
+        item_id = watch_item["id"]
+
+        watch_list = await client.get("/api/watch")
+        assert watch_list.status_code == 200
+        all_response_texts.append(watch_list.text)
+        assert any(item["id"] == item_id for item in watch_list.json()["items"])
+
+        # Mark blocked and verify retry resets to WATCHING; mismatch batch returns 409.
+        app.state.runtime.db.update_watch_status(item_id, WatchStatus.BLOCKED, message="test")
+        retry_ok = await client.post(f"/api/watch/{item_id}/retry")
+        assert retry_ok.status_code == 200
+        assert retry_ok.json()["status"] == "WATCHING"
+        all_response_texts.append(retry_ok.text)
+
+        stale_item = app.state.runtime.db.upsert_watch_item(
+            batch_code="2026-2027-1-ROUND1",
+            teaching_class_id="TC_OLD_001",
+            course_name="旧轮次课程",
+            course_type_code="XGXK",
+            status=WatchStatus.STALE_BATCH,
+        )
+        retry_conflict = await client.post(f"/api/watch/{stale_item.id}/retry")
+        assert retry_conflict.status_code == 409
+        all_response_texts.append(retry_conflict.text)
+
+        # 9. Settings validation (< 5.0 rejected, 6.0..12.0 accepted and persisted)
+        bad_settings = await client.patch(
+            "/api/settings",
+            json={"poll_interval_min_sec": 3.0, "poll_interval_max_sec": 10.0},
+        )
+        assert bad_settings.status_code in {400, 422}
+        all_response_texts.append(bad_settings.text)
+
+        ok_settings = await client.patch(
+            "/api/settings",
+            json={"poll_interval_min_sec": 6.0, "poll_interval_max_sec": 12.0},
+        )
+        assert ok_settings.status_code == 200
+        all_response_texts.append(ok_settings.text)
+        assert ok_settings.json()["poll_interval_min_sec"] == 6.0
+        assert ok_settings.json()["poll_interval_max_sec"] == 12.0
+        assert ok_settings.json()["min_request_gap_sec"] == 2.0
+
+        # 10. Monitor start -> pause
+        start_resp = await client.post("/api/monitor/start")
+        assert start_resp.status_code == 200
+        all_response_texts.append(start_resp.text)
+        assert start_resp.json()["state"] == "RUNNING"
+
+        pause_resp = await client.post("/api/monitor/pause")
+        assert pause_resp.status_code == 200
+        all_response_texts.append(pause_resp.text)
+        assert pause_resp.json()["state"] == "PAUSED_MANUAL"
+
+        # 11. Auth status & audit logs
+        auth_status_resp = await client.get("/api/auth/status")
+        assert auth_status_resp.status_code == 200
+        all_response_texts.append(auth_status_resp.text)
+
+        logs_resp = await client.get("/api/logs", params={"limit": 200, "level": ""})
+        assert logs_resp.status_code == 200
+        all_response_texts.append(logs_resp.text)
+        assert len(logs_resp.json()["items"]) >= 1
+
+        # 12. Delete watch item
+        delete_resp = await client.delete(f"/api/watch/{item_id}")
+        assert delete_resp.status_code == 200
+        assert delete_resp.json() == {"ok": True, "id": item_id}
+        all_response_texts.append(delete_resp.text)
+
+        # 13. Logout pauses monitor and clears session
+        logout_resp = await client.post("/api/auth/logout")
+        assert logout_resp.status_code == 200
+        assert logout_resp.json()["state"] == "LOGGED_OUT"
+        all_response_texts.append(logout_resp.text)
+
+        # Verify ZERO secrets appeared anywhere in any HTTP response or DB log!
+        combined_responses = "\n".join(all_response_texts)
+        db_logs = app.state.runtime.db.list_logs(limit=500)
+        combined_logs = "\n".join(
+            f"{row.message} {row.details_json}" for row in db_logs
+        )
+        for secret in secret_values:
+            assert secret not in combined_responses
+            assert secret not in combined_logs
+
+
+async def test_mock_admin_routes_only_mounted_in_mock_mode(
+    clean_ynu_env: None,
+    tmp_path: Path,
+) -> None:
+    mock_cfg = AppConfig(data_dir=tmp_path / "mock_data", mock=True)
+    async with (
+        _running_app(mock_cfg, rate_limiter=_RecordingRateLimiter()) as mock_app,
+        _make_client(mock_app) as client,
+    ):
+        resp = await client.get("/_mock/state")
+        assert resp.status_code == 200
+        assert "active_batch_code" in resp.json()
+
+    real_cfg = AppConfig(data_dir=tmp_path / "real_data", mock=False)
+    async with _running_app(real_cfg, rate_limiter=_RecordingRateLimiter()) as real_app:
+        assert real_app.state.runtime.mock_state is None
+        async with _make_client(real_app) as client:
+            resp = await client.get("/_mock/state")
+            assert resp.status_code == 404
+
+
+async def test_sse_events_streams_initial_snapshot_and_live_updates(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    config = AppConfig(data_dir=tmp_data_dir, mock=True)
+    async with _running_app(
+        config,
+        rate_limiter=_RecordingRateLimiter(),
+        sse_keepalive_sec=0.03,
+    ) as app:
+        async def _publish_and_close() -> None:
+            # Wait past at least one keepalive tick to ensure EventSubscription stays attached.
+            await asyncio.sleep(0.08)
+            app.state.runtime.event_bus.publish_event(
+                "watch_updated",
+                {"teaching_class_id": "TC_XGXK_001", "status": "WATCHING"},
+            )
+            await asyncio.sleep(0.05)
+            app.state.runtime.event_bus.close()
+
+        producer = asyncio.create_task(_publish_and_close())
+        try:
+            async with _make_client(app) as client, client.stream("GET", "/api/events") as resp:
+                assert resp.status_code == 200
+                assert resp.headers["content-type"].startswith("text/event-stream")
+                chunks = [line async for line in resp.aiter_lines()]
+        finally:
+            await producer
+
+        raw_sse = "\n".join(chunks)
+        assert "event: snapshot" in raw_sse
+        assert ": keepalive" in raw_sse
+        assert "event: watch_updated" in raw_sse
+
+        data_lines = [line[len("data: ") :] for line in chunks if line.startswith("data: ")]
+        parsed = [json.loads(line) for line in data_lines]
+        assert parsed[0]["type"] == "snapshot"
+        assert "session" in parsed[0]["payload"]
+        assert "monitor" in parsed[0]["payload"]
+        assert any(
+            evt["type"] == "watch_updated"
+            and evt["payload"]["teaching_class_id"] == "TC_XGXK_001"
+            for evt in parsed[1:]
+        )
+
+
+async def test_settings_persist_across_restart_and_batches_select_errors(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    config = AppConfig(data_dir=tmp_data_dir, mock=True, lan=False)
+    async with _running_app(config, rate_limiter=_RecordingRateLimiter()) as app:
+        assert app.state.runtime.security.pin is None
+        async with _make_client(app) as client:
+            await _login_via_api(client)
+
+            missing_batch = await client.post(
+                "/api/batches/select",
+                json={"batch_code": "NONEXISTENT-BATCH"},
+            )
+            assert missing_batch.status_code == 404
+
+            valid_batch = await client.post(
+                "/api/batches/select",
+                json={"batch_code": "2026-2027-1-ROUND1"},
+            )
+            assert valid_batch.status_code == 200
+            assert valid_batch.json()["batch_code"] == "2026-2027-1-ROUND1"
+
+            patch_resp = await client.patch(
+                "/api/settings",
+                json={"poll_interval_min_sec": 7.5, "poll_interval_max_sec": 14.5},
+            )
+            assert patch_resp.status_code == 200
+
+    # Restart app with same data_dir and verify persisted poll intervals are restored.
+    async with _running_app(config) as restarted_app, _make_client(restarted_app) as client:
+        settings_resp = await client.get("/api/settings")
+        assert settings_resp.status_code == 200
+        assert settings_resp.json()["poll_interval_min_sec"] == 7.5
+        assert settings_resp.json()["poll_interval_max_sec"] == 14.5
+
+
+async def test_lan_ephemeral_pin_generation_and_tampered_cookie_rejected(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    config = AppConfig(data_dir=tmp_data_dir, mock=True, lan=True)
+    async with _running_app(config, rate_limiter=_RecordingRateLimiter()) as app:
+        generated_pin = app.state.runtime.security.pin
+        assert generated_pin is not None
+        assert len(generated_pin) == 6
+        assert generated_pin.isdigit()
+
+        async with _make_client(
+            app,
+            client_ip="192.168.1.99",
+            base_url="http://192.168.1.10:8765",
+        ) as remote:
+            tampered = await remote.get(
+                "/api/auth/status",
+                headers={
+                    "Cookie": "ynu_lan_session=v1." + ("a" * 32) + "." + ("0" * 64),
+                },
+            )
+            assert tampered.status_code == 401
+
+            traversal = await remote.get("/static/../api/auth/status")
+            assert traversal.status_code == 401
+
+
+def test_cli_argument_parsing_and_banner(clean_ynu_env: None, tmp_path: Path) -> None:
+    parser = build_parser()
+
+    defaults = parser.parse_args([])
+    assert defaults.port == 8765
+    assert defaults.lan is False
+    assert defaults.lan_readonly is False
+    assert defaults.mock is False
+    assert defaults.no_browser is False
+    assert defaults.data_dir is None
+    default_cfg = config_from_args(defaults)
+    assert default_cfg.host == "127.0.0.1"
+    assert default_cfg.lan is False
+
+    lan_defaults = config_from_args(parser.parse_args(["--lan"]))
+    assert lan_defaults.host == "0.0.0.0"
+    assert lan_defaults.lan is True
+    assert lan_defaults.lan_readonly is False
+
+    lan_ro_defaults = config_from_args(parser.parse_args(["--lan-readonly"]))
+    assert lan_ro_defaults.host == "0.0.0.0"
+    assert lan_ro_defaults.lan is True
+    assert lan_ro_defaults.lan_readonly is True
+
+    parsed = parser.parse_args(
+        [
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "9000",
+            "--lan",
+            "--lan-readonly",
+            "--mock",
+            "--no-browser",
+            "--base-url",
+            "https://xk.ynu.edu.cn",
+            "--data-dir",
+            str(tmp_path / "custom_data"),
+        ]
+    )
+    assert parsed.host == "0.0.0.0"
+    assert parsed.port == 9000
+    assert parsed.lan is True
+    assert parsed.lan_readonly is True
+    assert parsed.mock is True
+    assert parsed.no_browser is True
+    assert parsed.base_url == "https://xk.ynu.edu.cn"
+    assert parsed.data_dir == tmp_path / "custom_data"
+
+    local_cfg = AppConfig(data_dir=tmp_path / "local", mock=False, lan=False)
+    local_banner = format_startup_banner(local_cfg, lan_pin="999888", os_name="Darwin")
+    assert "http://127.0.0.1:8765" in local_banner
+    assert "caffeinate -di" in local_banner
+    assert "999888" not in local_banner
+
+    lan_cfg = AppConfig(data_dir=tmp_path / "lan", mock=True, lan=True, lan_readonly=True)
+    lan_banner = format_startup_banner(
+        lan_cfg,
+        lan_pin="135790",
+        lan_ip="192.168.1.25",
+        os_name="Darwin",
+    )
+    assert "http://127.0.0.1:8765" in lan_banner
+    assert "http://192.168.1.25:8765" in lan_banner
+    assert "135790" in lan_banner
+    assert "私人 Wi-Fi" in lan_banner
+    assert "--mock" in lan_banner
+    assert "只读" in lan_banner
