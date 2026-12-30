@@ -77,6 +77,10 @@ const state = {
   totalCredits: 0,
   timetable: { arranged: [], unarranged: [] },
   selectedLoaded: false,
+  selectedLoading: false,
+  selectedReloadPending: false,
+  selectedSeq: 0,
+  searchSeq: 0,
   mockState: null,
   loginChallengeId: "",
   reloginChallengeId: "",
@@ -460,8 +464,13 @@ function applyReadOnlyUiState() {
 
 function openLanPinDialog() {
   const dialog = $("lan-pin-dialog");
-  showInlineNotice("lan-pin-error", "");
   $("lan-pin-input").value = "";
+  if (!state.pinCountdownTimer) {
+    showInlineNotice("lan-pin-error", "");
+    const submitBtn = $("lan-pin-submit-btn");
+    submitBtn.disabled = false;
+    submitBtn.textContent = "验证 PIN 并进入";
+  }
   if (!dialog.open) {
     dialog.showModal();
   }
@@ -496,6 +505,7 @@ function startPinLockoutCountdown(seconds) {
 
 async function handleLanPinSubmit(event) {
   event.preventDefault();
+  if (state.pinCountdownTimer) return;
   const input = $("lan-pin-input");
   const submitBtn = $("lan-pin-submit-btn");
   const pin = input.value.trim();
@@ -523,6 +533,8 @@ async function handleLanPinSubmit(event) {
       window.clearInterval(state.pinCountdownTimer);
       state.pinCountdownTimer = null;
     }
+    submitBtn.disabled = false;
+    submitBtn.textContent = "验证 PIN 并进入";
     $("lan-pin-dialog").close();
     applyReadOnlyUiState();
     await proceedAfterLanAuth();
@@ -914,17 +926,26 @@ async function handleReloginSubmit(event) {
   }
 }
 
+function clearWorkbenchSessionData() {
+  state.selectedSeq += 1;
+  state.searchSeq += 1;
+  state.selectedCourses = [];
+  state.totalCredits = 0;
+  state.timetable = { arranged: [], unarranged: [] };
+  state.selectedLoaded = false;
+  state.search.items = [];
+  state.search.hasSearched = false;
+  renderSelectedTable();
+  renderTimetable();
+  renderSearchTable();
+}
+
 async function handleLogout() {
   if (isReadOnlyRemote()) return;
   try {
     const snap = await apiFetch("/api/auth/logout", { method: "POST" });
     state.session = snap;
-    state.selectedCourses = [];
-    state.totalCredits = 0;
-    state.timetable = { arranged: [], unarranged: [] };
-    state.selectedLoaded = false;
-    state.search.items = [];
-    state.search.hasSearched = false;
+    clearWorkbenchSessionData();
     showToast("已安全退出教务登录并暂停监控。", "info");
     await enterLoginView();
   } catch (err) {
@@ -1032,16 +1053,18 @@ async function handleBatchSelectChange() {
       method: "POST",
       body: { batch_code: newCode },
     });
+    const alreadySynced = Boolean(
+      state.session && state.session.batch_code === snap.batch_code,
+    );
     state.session = snap;
-    state.search.items = [];
-    state.search.hasSearched = false;
-    state.selectedLoaded = false;
+    if (!alreadySynced) {
+      clearWorkbenchSessionData();
+    }
     renderSessionBar();
-    renderSearchTable();
     showToast(`已切换至选课轮次：${snap.batch_name || snap.batch_code}`, "success");
     await Promise.allSettled([loadWatchList(), loadMonitorStatus(), loadLogs()]);
-    if (state.activeTab === "selected") {
-      await loadSelectedAndTimetable();
+    if (state.activeTab === "selected" && !alreadySynced) {
+      await loadSelectedAndTimetable({ force: true });
     }
   } catch (err) {
     showToast(err.message || "切换选课轮次失败", "error");
@@ -1417,6 +1440,7 @@ function setupSearchControls() {
     btn.addEventListener("click", () => {
       const type = btn.dataset.courseType || "TJKC";
       state.search.courseType = type;
+      state.search.keyword = $("search-keyword").value.trim();
       state.search.page = 0;
       for (const sibling of catButtons) {
         sibling.setAttribute("aria-pressed", String(sibling === btn));
@@ -1447,6 +1471,9 @@ async function runCourseSearch(pageNumber) {
   const submitBtn = $("search-submit-btn");
   const prevBtn = $("search-prev-btn");
   const nextBtn = $("search-next-btn");
+  state.search.keyword = $("search-keyword").value.trim();
+  const seq = ++state.searchSeq;
+
   submitBtn.disabled = true;
   prevBtn.disabled = true;
   nextBtn.disabled = true;
@@ -1461,6 +1488,7 @@ async function runCourseSearch(pageNumber) {
 
   try {
     const data = await apiFetch(`/api/courses/search?${params.toString()}`);
+    if (seq !== state.searchSeq) return;
     state.search.page = data.page_number;
     state.search.pageSize = data.page_size;
     state.search.totalCount = data.total_count;
@@ -1472,10 +1500,13 @@ async function runCourseSearch(pageNumber) {
     state.search.hasSearched = true;
     renderSearchTable();
   } catch (err) {
+    if (seq !== state.searchSeq) return;
     showInlineNotice("search-error", err.message || "查询课程失败");
     updateSearchPagination();
   } finally {
-    submitBtn.disabled = false;
+    if (seq === state.searchSeq) {
+      submitBtn.disabled = false;
+    }
   }
 }
 
@@ -1944,30 +1975,44 @@ async function handleWatchDelete(item) {
 
 /* ==================== TAB 3: SELECTED COURSES & TIMETABLE ==================== */
 
-async function loadSelectedAndTimetable({ silent = false } = {}) {
+async function loadSelectedAndTimetable({ silent = false, force = false } = {}) {
+  if (state.selectedLoading) {
+    if (force) state.selectedReloadPending = true;
+    return;
+  }
+  state.selectedLoading = true;
+  state.selectedReloadPending = false;
+  const seq = ++state.selectedSeq;
   const refreshBtn = $("selected-refresh-btn");
   refreshBtn.disabled = true;
   if (!silent) showInlineNotice("selected-error", "");
 
   try {
     const selectedData = await apiFetch("/api/courses/selected");
+    if (seq !== state.selectedSeq) return;
     state.selectedCourses = selectedData.items || [];
     state.totalCredits = Number(selectedData.total_credits || 0);
     state.selectedLoaded = true;
     renderSelectedTable();
 
     const ttData = await apiFetch("/api/courses/timetable");
+    if (seq !== state.selectedSeq) return;
     state.timetable = {
       arranged: ttData.arranged || [],
       unarranged: ttData.unarranged || [],
     };
     renderTimetable();
   } catch (err) {
-    if (!silent) {
+    if (seq === state.selectedSeq && !silent) {
       showInlineNotice("selected-error", err.message || "加载已选课程或课表失败");
     }
   } finally {
+    state.selectedLoading = false;
     refreshBtn.disabled = false;
+    if (state.selectedReloadPending && state.stage === "workbench" && state.session?.state === "ACTIVE") {
+      state.selectedReloadPending = false;
+      loadSelectedAndTimetable({ silent: true });
+    }
   }
 }
 
@@ -1978,7 +2023,7 @@ function scheduleSelectedRefresh() {
   state.selectedRefreshTimer = window.setTimeout(() => {
     state.selectedRefreshTimer = null;
     if (state.stage === "workbench" && state.session?.state === "ACTIVE") {
-      loadSelectedAndTimetable({ silent: true });
+      loadSelectedAndTimetable({ silent: true, force: true });
     }
   }, 500);
 }
@@ -2305,15 +2350,43 @@ function connectSse() {
     }
   });
 
+  function handleSessionTransition(snap, prevBatchCode, { fromSnapshot = false } = {}) {
+    const batchChanged = Boolean(
+      prevBatchCode && snap.batch_code && prevBatchCode !== snap.batch_code,
+    );
+
+    if (snap.state === "ACTIVE") {
+      if (state.stage === "login" && isPreflightAcknowledged()) {
+        enterWorkbench();
+      } else if (state.stage === "workbench" && batchChanged) {
+        clearWorkbenchSessionData();
+        if (!fromSnapshot) {
+          loadWatchList().catch(() => {});
+        }
+        if (state.activeTab === "selected") {
+          loadSelectedAndTimetable({ silent: true, force: true });
+        }
+      }
+    } else if (snap.state === "EXPIRED") {
+      if (state.stage === "workbench") {
+        triggerAuthExpiredUi("教务选课会话已过期，监控已自动暂停，请重新输入验证码登录。");
+      }
+    } else if (snap.state === "LOGGED_OUT") {
+      if (state.stage === "workbench") {
+        const reloginDialog = $("relogin-dialog");
+        if (reloginDialog.open) reloginDialog.close();
+        clearWorkbenchSessionData();
+        enterLoginView();
+      }
+    }
+  }
+
   source.addEventListener("snapshot", (event) => {
     const payload = parseSsePayload(event);
     if (!payload) return;
     setSseIndicator("connected", "实时已连");
 
-    if (payload.session) {
-      state.session = payload.session;
-      renderSessionBar();
-    }
+    const prevBatchCode = state.session ? state.session.batch_code : "";
     if (payload.monitor) {
       state.monitor = payload.monitor;
       renderMonitorBar();
@@ -2328,20 +2401,21 @@ function connectSse() {
       state.settings = payload.settings;
       renderMonitorBar();
     }
+    if (payload.session) {
+      state.session = payload.session;
+      renderSessionBar();
+      handleSessionTransition(payload.session, prevBatchCode, { fromSnapshot: true });
+    }
     scheduleLogsRefresh();
   });
 
   source.addEventListener("session_updated", (event) => {
     const snap = parseSsePayload(event);
     if (!snap) return;
+    const prevBatchCode = state.session ? state.session.batch_code : "";
     state.session = snap;
     renderSessionBar();
-
-    if (snap.state === "ACTIVE" && state.stage === "login" && isPreflightAcknowledged()) {
-      enterWorkbench();
-    } else if (snap.state === "EXPIRED" && state.stage === "workbench") {
-      triggerAuthExpiredUi("教务选课会话已过期，监控已自动暂停，请重新输入验证码登录。");
-    }
+    handleSessionTransition(snap, prevBatchCode, { fromSnapshot: false });
     scheduleLogsRefresh();
   });
 

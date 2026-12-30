@@ -1141,6 +1141,7 @@ select:disabled {
 
 /* Keep spacing/backgrounds on child wrapper inside tabpanel (MWG tabs guidance) */
 .panel-card {
+  container-type: inline-size;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
@@ -1235,7 +1236,6 @@ select:disabled {
   max-inline-size: 100%;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
-  container-type: inline-size;
 }
 
 .data-table {
@@ -1307,7 +1307,7 @@ select:disabled {
   color: var(--text-muted);
 }
 
-.row-confirmed {
+.data-table tbody tr.row-confirmed {
   background: var(--emerald-bg);
 }
 
@@ -1343,6 +1343,10 @@ select:disabled {
     overflow: hidden;
   }
 
+  .data-table tbody tr.row-confirmed {
+    background: var(--emerald-bg);
+  }
+
   .data-table tbody tr.empty-row {
     border-style: dashed;
   }
@@ -1369,6 +1373,7 @@ select:disabled {
     color: var(--text-secondary);
     font-size: 0.8rem;
     flex: none;
+    margin-inline-end: auto;
   }
 
   .data-table tbody tr.empty-row td {

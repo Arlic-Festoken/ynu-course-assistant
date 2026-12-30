@@ -145,6 +145,12 @@ async def test_e2e_preflight_login_search_grab_verify_and_401_resume(
         assert "color-scheme: light dark" in css_resp.text
         assert "overscroll-behavior: contain" in css_resp.text
         assert "@container" in css_resp.text
+        assert not re.search(r"@import\b", css_resp.text, re.IGNORECASE)
+        assert not re.search(
+            r"""url\(\s*["']?(?:https?:)?//""",
+            css_resp.text,
+            re.IGNORECASE,
+        )
 
         js_resp = await client.get("/static/app.js")
         assert js_resp.status_code == 200
@@ -408,3 +414,76 @@ async def test_e2e_lan_readonly_serves_spa_and_enforces_pin_gate(
 
         assert (await remote.get("/api/preflight")).status_code == 200
         assert (await remote.post("/api/auth/captcha")).status_code == 403
+
+
+async def test_e2e_batch_switch_marks_stale_and_timetable_loads(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    async with _running_mock_app(tmp_data_dir) as app, _make_client(app) as client:
+        session = await _login(client)
+        assert session["batch_code"] == "2026-2027-1-ROUND2"
+
+        # Verify read-only weekly timetable returns arranged and unarranged courses.
+        tt_resp = await client.get("/api/courses/timetable")
+        assert tt_resp.status_code == 200
+        tt_data = tt_resp.json()
+        assert len(tt_data["arranged"]) >= 1
+        assert any(
+            entry["course_name"] == "高等数学（上）" and entry["day_of_week"] == 1
+            for entry in tt_data["arranged"]
+        )
+        assert len(tt_data["unarranged"]) >= 1
+        assert any(
+            entry.get("courseName") == "大学生创新创业实践"
+            for entry in tt_data["unarranged"]
+        )
+
+        # Add a watch item under ROUND2.
+        watch_resp = await client.post(
+            "/api/watch",
+            json={
+                "teaching_class_id": "TC_XGXK_001",
+                "course_number": "GE101",
+                "course_name": "云南民族文化赏析",
+                "teacher_name": "周琳",
+                "course_type_code": "XGXK",
+                "credit": "2.0",
+            },
+        )
+        assert watch_resp.status_code == 201
+        watch_id = watch_resp.json()["id"]
+        assert watch_resp.json()["status"] == "WATCHING"
+
+        # Switch mock upstream to a new open batch, refresh batches, and select it.
+        switch_resp = await client.post(
+            "/_mock/switch-batch",
+            json={
+                "batch_code": "2026-2027-1-ROUND3",
+                "batch_name": "2026秋季第三轮补选",
+            },
+        )
+        assert switch_resp.status_code == 200
+
+        refresh_resp = await client.get("/api/batches", params={"refresh": "true"})
+        assert refresh_resp.status_code == 200
+        refreshed_batches = refresh_resp.json()["available_batches"]
+        round3 = next(
+            (b for b in refreshed_batches if b["code"] == "2026-2027-1-ROUND3"),
+            None,
+        )
+        assert round3 is not None
+        assert round3["is_open"] is True
+
+        select_resp = await client.post(
+            "/api/batches/select",
+            json={"batch_code": "2026-2027-1-ROUND3"},
+        )
+        assert select_resp.status_code == 200
+        selected_snap = select_resp.json()
+        assert selected_snap["batch_code"] == "2026-2027-1-ROUND3"
+        assert selected_snap["stale_batch_count"] == 1
+
+        watch_items = (await client.get("/api/watch")).json()["items"]
+        updated_item = next(item for item in watch_items if item["id"] == watch_id)
+        assert updated_item["status"] == "STALE_BATCH"

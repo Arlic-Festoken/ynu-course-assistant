@@ -322,14 +322,14 @@
         <main class="workbench-main">
           <!-- Accessible Tablist -->
           <div class="tabs-bar" role="tablist" aria-label="选课助手功能区">
-            <button type="button" role="tab" id="tab-search" class="tab-btn" aria-selected="true" tabindex="0">
+            <button type="button" role="tab" id="tab-search" class="tab-btn" aria-selected="true" aria-controls="panel-search" tabindex="0">
               <span>查课添加</span>
             </button>
-            <button type="button" role="tab" id="tab-watch" class="tab-btn" aria-selected="false" tabindex="-1">
+            <button type="button" role="tab" id="tab-watch" class="tab-btn" aria-selected="false" aria-controls="panel-watch" tabindex="-1">
               <span>待抢清单</span>
               <span id="tab-watch-count" class="tab-badge mono-text">0</span>
             </button>
-            <button type="button" role="tab" id="tab-selected" class="tab-btn" aria-selected="false" tabindex="-1">
+            <button type="button" role="tab" id="tab-selected" class="tab-btn" aria-selected="false" aria-controls="panel-selected" tabindex="-1">
               <span>已选课程与课表</span>
               <span id="tab-selected-count" class="tab-badge mono-text">0</span>
             </button>
@@ -706,6 +706,7 @@
             min="5"
             max="120"
             step="0.5"
+            autofocus
             required
           >
         </div>
