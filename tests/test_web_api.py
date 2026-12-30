@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
+import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,8 +11,16 @@ from typing import Any
 
 import httpx
 import pytest
+import uvicorn
 
-from ynu_course_assistant.cli import build_parser, config_from_args, format_startup_banner
+from ynu_course_assistant.cli import (
+    GracefulUvicornServer,
+    build_parser,
+    config_from_args,
+    detect_lan_ipv4,
+    format_startup_banner,
+)
+from ynu_course_assistant.cli import main as cli_main
 from ynu_course_assistant.config import AppConfig
 from ynu_course_assistant.engine.rate_limiter import Priority, RateLimiter
 from ynu_course_assistant.mock_server import VALID_MOCK_CAPTCHA
@@ -106,6 +116,51 @@ async def _login_via_api(
     assert login_resp.status_code == 200
     data: dict[str, Any] = login_resp.json()
     return data
+
+
+async def _send_raw_asgi_http(
+    app: Any,
+    *,
+    path: str = "/api/auth/status",
+    method: str = "GET",
+    headers: list[tuple[bytes, bytes]],
+    client: tuple[str, int] = ("127.0.0.1", 54321),
+) -> tuple[int, bytes]:
+    """Invoke ASGI app directly to test malformed/missing/duplicate Host headers."""
+    status_code = 0
+    body_chunks: list[bytes] = []
+    sent_request = False
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": headers,
+        "client": client,
+        "server": ("127.0.0.1", 8765),
+    }
+
+    async def _receive() -> dict[str, Any]:
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def _send(message: dict[str, Any]) -> None:
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = int(message["status"])
+        elif message["type"] == "http.response.body":
+            body_chunks.append(bytes(message.get("body", b"")))
+
+    await app(scope, _receive, _send)
+    return status_code, b"".join(body_chunks)
 
 
 async def test_local_mode_blocks_non_loopback_host_header(
@@ -357,14 +412,18 @@ async def test_full_api_workflow_never_leaks_tokens_or_passwords(
     all_response_texts: list[str] = []
 
     async with _running_app(config, rate_limiter=limiter) as app, _make_client(app) as client:
-        # 1. Preflight
+        # 1. Preflight (verify interactive rate-limiter pacing)
+        preflight_before = len(limiter.acquire_log)
         preflight_resp = await client.get("/api/preflight")
         assert preflight_resp.status_code == 200
         all_response_texts.append(preflight_resp.text)
         assert preflight_resp.json()["ready_for_login"] is True
         assert preflight_resp.json()["mode"] == "mock"
+        preflight_acquires = limiter.acquire_log[preflight_before:]
+        assert len(preflight_acquires) == 1
+        assert preflight_acquires[0][0] == "interactive"
 
-        # 2. Malformed login 422 must NOT echo submitted password.
+        # 2. Malformed login 422 (dict and bare non-dict JSON) must NOT echo password.
         malformed_login = await client.post(
             "/api/auth/login",
             json={"student_code": "20231001001", "password": secret_password},
@@ -372,6 +431,31 @@ async def test_full_api_workflow_never_leaks_tokens_or_passwords(
         assert malformed_login.status_code == 422
         all_response_texts.append(malformed_login.text)
         assert secret_password not in malformed_login.text
+
+        raw_string_login = await client.post(
+            "/api/auth/login",
+            content=b'"MySuperSecretPwd999"',
+            headers={"Content-Type": "application/json"},
+        )
+        assert raw_string_login.status_code == 422
+        all_response_texts.append(raw_string_login.text)
+        assert "MySuperSecretPwd999" not in raw_string_login.text
+
+        # 2b. Wrong CAPTCHA login returns 400 and never leaks password.
+        bad_captcha_resp = await client.post("/api/auth/captcha")
+        assert bad_captcha_resp.status_code == 200
+        bad_login_resp = await client.post(
+            "/api/auth/login",
+            json={
+                "challenge_id": bad_captcha_resp.json()["challenge_id"],
+                "student_code": "20231001001",
+                "password": secret_password,
+                "verify_code": "WRONG",
+            },
+        )
+        assert bad_login_resp.status_code == 400
+        all_response_texts.append(bad_login_resp.text)
+        assert secret_password not in bad_login_resp.text
 
         # 3. Captcha + Login
         captcha_resp = await client.post("/api/auth/captcha")
@@ -509,7 +593,7 @@ async def test_full_api_workflow_never_leaks_tokens_or_passwords(
         assert ok_settings.json()["poll_interval_max_sec"] == 12.0
         assert ok_settings.json()["min_request_gap_sec"] == 2.0
 
-        # 10. Monitor start -> pause
+        # 10. Monitor start -> pause -> resume -> pause
         start_resp = await client.post("/api/monitor/start")
         assert start_resp.status_code == 200
         all_response_texts.append(start_resp.text)
@@ -519,6 +603,16 @@ async def test_full_api_workflow_never_leaks_tokens_or_passwords(
         assert pause_resp.status_code == 200
         all_response_texts.append(pause_resp.text)
         assert pause_resp.json()["state"] == "PAUSED_MANUAL"
+
+        resume_resp = await client.post("/api/monitor/resume")
+        assert resume_resp.status_code == 200
+        all_response_texts.append(resume_resp.text)
+        assert resume_resp.json()["state"] == "RUNNING"
+
+        pause_again = await client.post("/api/monitor/pause")
+        assert pause_again.status_code == 200
+        all_response_texts.append(pause_again.text)
+        assert pause_again.json()["state"] == "PAUSED_MANUAL"
 
         # 11. Auth status & audit logs
         auth_status_resp = await client.get("/api/auth/status")
@@ -685,11 +779,151 @@ async def test_lan_ephemeral_pin_generation_and_tampered_cookie_rejected(
             assert traversal.status_code == 401
 
 
-def test_cli_argument_parsing_and_banner(clean_ynu_env: None, tmp_path: Path) -> None:
+async def test_dns_rebinding_blocked_in_lan_and_lan_readonly_modes(
+    clean_ynu_env: None,
+    tmp_path: Path,
+) -> None:
+    # In --lan mode, a loopback client with a DNS-rebound Host header MUST NOT bypass PIN!
+    lan_cfg = AppConfig(data_dir=tmp_path / "lan_rebind", mock=True, lan=True, lan_readonly=False)
+    async with _running_app(
+        lan_cfg,
+        lan_pin="112233",
+        rate_limiter=_RecordingRateLimiter(),
+    ) as app, _make_client(app, client_ip="127.0.0.1") as rebound_client:
+        rebound_headers = {"Host": "evil.example.com:8765"}
+
+        status_resp = await rebound_client.get(
+            "/api/lan-auth/status",
+            headers=rebound_headers,
+        )
+        assert status_resp.status_code == 200
+        assert status_resp.json() == {
+            "lan_enabled": True,
+            "lan_readonly": False,
+            "is_loopback": False,
+            "authenticated": False,
+        }
+
+        assert (
+            await rebound_client.get("/api/auth/status", headers=rebound_headers)
+        ).status_code == 401
+        assert (
+            await rebound_client.post(
+                "/api/watch",
+                headers=rebound_headers,
+                json={
+                    "teaching_class_id": "TC_XGXK_001",
+                    "course_name": "云南民族文化赏析",
+                    "course_type_code": "XGXK",
+                },
+            )
+        ).status_code == 401
+
+        # Non-dict JSON body on /api/lan-auth returns 422 without echoing secret string.
+        bad_pin_body = await rebound_client.post(
+            "/api/lan-auth",
+            content=b'"MySuperSecretPwd999"',
+            headers={**rebound_headers, "Content-Type": "application/json"},
+        )
+        assert bad_pin_body.status_code == 422
+        assert "MySuperSecretPwd999" not in bad_pin_body.text
+
+    # In --lan-readonly mode, DNS-rebound loopback client MUST NOT bypass write protection
+    # even if it somehow obtained a valid PIN cookie.
+    ro_cfg = AppConfig(data_dir=tmp_path / "ro_rebind", mock=True, lan_readonly=True)
+    async with _running_app(
+        ro_cfg,
+        lan_pin="445566",
+        rate_limiter=_RecordingRateLimiter(),
+    ) as ro_app, _make_client(ro_app, client_ip="127.0.0.1") as rebound_ro:
+        rebound_headers = {"Host": "evil.example.com:8765"}
+        assert (
+            await rebound_ro.post(
+                "/api/lan-auth",
+                headers=rebound_headers,
+                json={"pin": "445566"},
+            )
+        ).status_code == 200
+        assert (
+            await rebound_ro.get("/api/auth/status", headers=rebound_headers)
+        ).status_code == 200
+        assert (
+            await rebound_ro.post(
+                "/api/auth/login",
+                headers=rebound_headers,
+                json={
+                    "challenge_id": "fake",
+                    "student_code": "20231001001",
+                    "password": "x",
+                    "verify_code": "1234",
+                },
+            )
+        ).status_code == 403
+        assert (
+            await rebound_ro.post(
+                "/api/watch",
+                headers=rebound_headers,
+                json={
+                    "teaching_class_id": "TC_XGXK_001",
+                    "course_name": "云南民族文化赏析",
+                    "course_type_code": "XGXK",
+                },
+            )
+        ).status_code == 403
+
+
+async def test_local_mode_blocks_non_loopback_client_and_malformed_host_headers(
+    clean_ynu_env: None,
+    tmp_path: Path,
+) -> None:
+    local_cfg = AppConfig(data_dir=tmp_path / "local_sec", mock=True, lan=False)
+    async with _running_app(local_cfg, rate_limiter=_RecordingRateLimiter()) as app:
+        # Non-loopback peer IP rejected with 403 in local-only mode even with valid Host!
+        async with _make_client(
+            app,
+            client_ip="192.168.1.99",
+            base_url="http://127.0.0.1:8765",
+        ) as remote_in_local:
+            resp = await remote_in_local.get(
+                "/api/auth/status",
+                headers={"Host": "127.0.0.1:8765"},
+            )
+            assert resp.status_code == 403
+
+        # Malformed Host headers (missing, duplicate, non-ASCII superscript ports) -> 403, not 500!
+        malformed_header_cases = [
+            [],  # Missing Host
+            [(b"host", b"127.0.0.1:8765"), (b"host", b"evil.example.com")],  # Duplicate Host
+            [(b"host", b"127.0.0.1:\xb2")],  # Latin-1 superscript digit ²
+            [(b"host", b"[::1]:\xb3")],  # Latin-1 superscript digit ³ on IPv6
+        ]
+        for hdrs in malformed_header_cases:
+            status_code, _ = await _send_raw_asgi_http(app, headers=hdrs)
+            assert status_code == 403
+
+    # Also verify malformed superscript-port Host header returns 403 (never 500) in LAN mode.
+    lan_cfg = AppConfig(data_dir=tmp_path / "lan_sec", mock=True, lan=True)
+    async with _running_app(
+        lan_cfg,
+        lan_pin="123456",
+        rate_limiter=_RecordingRateLimiter(),
+    ) as lan_app:
+        status_code, _ = await _send_raw_asgi_http(
+            lan_app,
+            headers=[(b"host", b"127.0.0.1:\xb2")],
+        )
+        assert status_code == 403
+
+
+def test_cli_argument_parsing_and_banner(
+    clean_ynu_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     parser = build_parser()
 
     defaults = parser.parse_args([])
-    assert defaults.port == 8765
+    assert defaults.port is None
     assert defaults.lan is False
     assert defaults.lan_readonly is False
     assert defaults.mock is False
@@ -697,7 +931,23 @@ def test_cli_argument_parsing_and_banner(clean_ynu_env: None, tmp_path: Path) ->
     assert defaults.data_dir is None
     default_cfg = config_from_args(defaults)
     assert default_cfg.host == "127.0.0.1"
+    assert default_cfg.port == 8765
     assert default_cfg.lan is False
+
+    # YNU_ASSIST_PORT is respected when --port is omitted.
+    monkeypatch.setenv("YNU_ASSIST_PORT", "9123")
+    env_port_cfg = config_from_args(parser.parse_args([]))
+    assert env_port_cfg.port == 9123
+    monkeypatch.delenv("YNU_ASSIST_PORT")
+
+    # Non-loopback --host without --lan / --lan-readonly is rejected.
+    with pytest.raises(ValueError, match="--lan"):
+        config_from_args(parser.parse_args(["--host", "0.0.0.0"]))
+
+    monkeypatch.setenv("YNU_ASSIST_HOST", "0.0.0.0")
+    with pytest.raises(ValueError, match="--lan"):
+        config_from_args(parser.parse_args([]))
+    monkeypatch.delenv("YNU_ASSIST_HOST")
 
     lan_defaults = config_from_args(parser.parse_args(["--lan"]))
     assert lan_defaults.host == "0.0.0.0"
@@ -753,3 +1003,64 @@ def test_cli_argument_parsing_and_banner(clean_ynu_env: None, tmp_path: Path) ->
     assert "私人 Wi-Fi" in lan_banner
     assert "--mock" in lan_banner
     assert "只读" in lan_banner
+
+
+def test_cli_main_graceful_exit_and_detect_lan_ipv4(
+    clean_ynu_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_data_dir: Path,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def _fake_server_run(self: GracefulUvicornServer, sockets: Any = None) -> None:
+        captured["server"] = self
+        captured["config"] = self.config
+        app = self.config.app
+        assert hasattr(app, "state")
+        runtime = app.state.runtime
+        assert runtime.event_bus.is_closed is False
+        # Simulate Ctrl+C (SIGINT) and verify EventBus closes immediately for SSE streams.
+        self.handle_exit(signal.SIGINT, None)
+        assert runtime.event_bus.is_closed is True
+        assert self.should_exit is True
+        # Clean up resources since lifespan did not run under monkeypatched run().
+        asyncio.run(runtime.client.aclose())
+        runtime.db.close()
+
+    monkeypatch.setattr(uvicorn.Server, "run", _fake_server_run)
+
+    cli_main(["--no-browser", "--mock", "--data-dir", str(tmp_data_dir)])
+
+    assert isinstance(captured["server"], GracefulUvicornServer)
+    assert captured["config"].host == "127.0.0.1"
+    assert captured["config"].port == 8765
+    assert captured["config"].proxy_headers is False
+    assert captured["config"].timeout_graceful_shutdown == 3
+
+    stdout = capsys.readouterr().out
+    assert "http://127.0.0.1:8765" in stdout
+    assert "--mock" in stdout
+
+    # detect_lan_ipv4(): mocked UDP socket and OSError fallback
+    class _FakeSocket:
+        def __enter__(self) -> _FakeSocket:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def connect(self, _addr: tuple[str, int]) -> None:
+            return None
+
+        def getsockname(self) -> tuple[str, int]:
+            return ("192.168.50.12", 51234)
+
+    monkeypatch.setattr(socket, "socket", lambda *a, **kw: _FakeSocket())
+    assert detect_lan_ipv4() == "192.168.50.12"
+
+    def _raise_oserror(*_a: object, **_kw: object) -> Any:
+        raise OSError("network unreachable")
+
+    monkeypatch.setattr(socket, "socket", _raise_oserror)
+    assert detect_lan_ipv4() == "127.0.0.1"

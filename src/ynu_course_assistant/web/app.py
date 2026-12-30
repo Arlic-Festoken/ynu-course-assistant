@@ -210,22 +210,27 @@ def _redact_obj(value: Any) -> Any:
     return value
 
 
-def _sanitize_validation_errors(errors: Sequence[Any]) -> list[Any]:
+_SENSITIVE_VALIDATION_PATHS: frozenset[str] = frozenset(
+    {"/api/auth/login", "/api/lan-auth"}
+)
+
+
+def _sanitize_validation_errors(
+    errors: Sequence[Any],
+    *,
+    sensitive_path: bool = False,
+) -> list[Any]:
     sanitized: list[Any] = []
     for err in errors:
         if isinstance(err, dict):
             entry = dict(err)
-            loc = entry.get("loc")
-            loc_parts = [str(part) for part in loc] if isinstance(loc, (list, tuple)) else []
-            if any(_is_sensitive_name(part) for part in loc_parts):
-                entry["input"] = "[REDACTED]"
-            elif "input" in entry:
-                entry["input"] = _redact_obj(entry["input"])
+            # Never echo raw user input (dict, list, or bare string) back in 422 responses.
+            entry.pop("input", None)
             if "ctx" in entry:
-                entry["ctx"] = _redact_obj(entry["ctx"])
+                entry["ctx"] = "[REDACTED]" if sensitive_path else _redact_obj(entry["ctx"])
             sanitized.append(entry)
         else:
-            sanitized.append(_redact_obj(err))
+            sanitized.append("[REDACTED]" if sensitive_path else _redact_obj(err))
     return sanitized
 
 
@@ -351,11 +356,26 @@ def create_app(
         try:
             yield
         finally:
-            await monitor.shutdown()
-            await session_manager.stop_heartbeat()
-            event_bus.close()
-            await client.aclose()
-            db.close()
+            try:
+                await monitor.shutdown()
+            except Exception:
+                logger.exception("Error shutting down monitor")
+            try:
+                await session_manager.stop_heartbeat()
+            except Exception:
+                logger.exception("Error stopping session heartbeat")
+            try:
+                event_bus.close()
+            except Exception:
+                logger.exception("Error closing event bus")
+            try:
+                await client.aclose()
+            except Exception:
+                logger.exception("Error closing upstream HTTP client")
+            try:
+                db.close()
+            except Exception:
+                logger.exception("Error closing StateDB")
 
     app = FastAPI(
         title="YNU Course Assistant",
@@ -370,10 +390,15 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def _validation_exception_handler(
-        _request: Request,
+        request: Request,
         exc: RequestValidationError,
     ) -> JSONResponse:
-        safe_errors = _sanitize_validation_errors(exc.errors())
+        normalized_path = request.url.path.rstrip("/") or "/"
+        sensitive_path = normalized_path in _SENSITIVE_VALIDATION_PATHS
+        safe_errors = _sanitize_validation_errors(
+            exc.errors(),
+            sensitive_path=sensitive_path,
+        )
         return JSONResponse(
             status_code=422,
             content={"detail": jsonable_encoder(safe_errors)},
@@ -399,11 +424,12 @@ def create_app(
 
     @app.get("/api/preflight", response_model=PreflightReport)
     async def api_preflight() -> PreflightReport:
+        await effective_rate_limiter.acquire("interactive")
         return await run_preflight(config, client)
 
     @app.get("/api/lan-auth/status", response_model=LanAuthStatusResponse)
     async def api_lan_auth_status(request: Request) -> LanAuthStatusResponse:
-        is_loopback = security.is_loopback_request(request)
+        is_loopback = security.is_trusted_loopback_request(request)
         authenticated = security.is_authenticated_request(request)
         return LanAuthStatusResponse(
             lan_enabled=security.lan_enabled,
@@ -831,20 +857,20 @@ def create_app(
     @app.get("/api/events")
     async def api_events(request: Request) -> StreamingResponse:
         async def _event_stream() -> AsyncIterator[str]:
-            snapshot_event = AppEvent(
-                type="snapshot",
-                payload={
-                    "session": session_manager.snapshot().model_dump(mode="json"),
-                    "monitor": monitor.snapshot().model_dump(mode="json"),
-                    "watch_items": [
-                        item.model_dump(mode="json") for item in db.list_watch_items()
-                    ],
-                    "settings": _current_settings().model_dump(mode="json"),
-                },
-            )
-            yield _format_sse_event("snapshot", snapshot_event.model_dump(mode="json"))
-
             async with event_bus.subscribe() as subscription:
+                snapshot_event = AppEvent(
+                    type="snapshot",
+                    payload={
+                        "session": session_manager.snapshot().model_dump(mode="json"),
+                        "monitor": monitor.snapshot().model_dump(mode="json"),
+                        "watch_items": [
+                            item.model_dump(mode="json") for item in db.list_watch_items()
+                        ],
+                        "settings": _current_settings().model_dump(mode="json"),
+                    },
+                )
+                yield _format_sse_event("snapshot", snapshot_event.model_dump(mode="json"))
+
                 next_task: asyncio.Task[AppEvent] | None = None
                 try:
                     while True:
@@ -872,8 +898,9 @@ def create_app(
                             event.model_dump(mode="json"),
                         )
                 finally:
-                    if next_task is not None and not next_task.done():
-                        next_task.cancel()
+                    if next_task is not None:
+                        if not next_task.done():
+                            next_task.cancel()
                         with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
                             await next_task
 

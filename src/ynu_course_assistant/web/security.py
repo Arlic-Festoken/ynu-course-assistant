@@ -31,11 +31,23 @@ _PUBLIC_STATIC_EXACT_PATHS: frozenset[str] = frozenset(
     {"/", "/index.html", "/app.css", "/app.js", "/favicon.ico"}
 )
 
-LOCAL_HOST_FORBIDDEN_DETAIL: str = "Forbidden Host header in local-only mode"
+LOCAL_HOST_FORBIDDEN_DETAIL: str = (
+    "Forbidden non-loopback client or Host header in local-only mode"
+)
+INVALID_HOST_DETAIL: str = "Invalid or missing Host header"
 LAN_AUTH_REQUIRED_DETAIL: str = "LAN PIN authentication required"
 LAN_READONLY_DETAIL: str = (
     "当前为局域网只读模式，请在电脑本机（127.0.0.1）执行登录或写操作"
 )
+
+
+def _parse_valid_port(port_str: str) -> int | None:
+    if not port_str or not port_str.isascii() or not port_str.isdigit():
+        return None
+    port = int(port_str)
+    if not (1 <= port <= 65535):
+        return None
+    return port
 
 
 def extract_host_hostname(host_header: str) -> str | None:
@@ -55,11 +67,7 @@ def extract_host_hostname(host_header: str) -> str | None:
         if remainder:
             if not remainder.startswith(":"):
                 return None
-            port_str = remainder[1:]
-            if not port_str.isdigit():
-                return None
-            port = int(port_str)
-            if not (1 <= port <= 65535):
+            if _parse_valid_port(remainder[1:]) is None:
                 return None
         return ipv6_host
 
@@ -68,10 +76,7 @@ def extract_host_hostname(host_header: str) -> str | None:
         return lowered
     if colon_count == 1:
         hostname, port_str = lowered.split(":", 1)
-        if not hostname or not port_str.isdigit():
-            return None
-        port = int(port_str)
-        if not (1 <= port <= 65535):
+        if not hostname or _parse_valid_port(port_str) is None:
             return None
         return hostname
 
@@ -200,6 +205,12 @@ class LanAuthGuard:
         hostname = extract_host_hostname(host_headers[0])
         return hostname is not None and hostname in ALLOWED_LOCAL_HOSTS
 
+    def is_trusted_loopback_request(self, request: Request) -> bool:
+        """Require BOTH a loopback peer IP and an allowed local Host header."""
+        return self.is_loopback_request(request) and self.is_allowed_local_host(
+            request.headers.getlist("host")
+        )
+
     def issue_session_cookie(self) -> str:
         if self._signing_key is None:
             raise RuntimeError("Cannot issue LAN session cookie when LAN mode is disabled")
@@ -236,8 +247,8 @@ class LanAuthGuard:
 
     def is_authenticated_request(self, request: Request) -> bool:
         if not self._config.lan:
-            return True
-        if self.is_loopback_request(request):
+            return self.is_trusted_loopback_request(request)
+        if self.is_trusted_loopback_request(request):
             return True
         return self.verify_session_cookie(request.cookies.get(self._cookie_name))
 
@@ -295,16 +306,23 @@ class LanAuthGuard:
             return (False, None)
 
     def check_request(self, request: Request) -> JSONResponse | None:
-        """Evaluate Host-header, LAN PIN, and --lan-readonly policies for a request."""
+        """Evaluate Host-header, loopback, LAN PIN, and --lan-readonly policies."""
+        host_headers = request.headers.getlist("host")
+        if len(host_headers) != 1 or extract_host_hostname(host_headers[0]) is None:
+            detail = (
+                LOCAL_HOST_FORBIDDEN_DETAIL if not self._config.lan else INVALID_HOST_DETAIL
+            )
+            return JSONResponse(status_code=403, content={"detail": detail})
+
         if not self._config.lan:
-            if not self.is_allowed_local_host(request.headers.getlist("host")):
+            if not self.is_trusted_loopback_request(request):
                 return JSONResponse(
                     status_code=403,
                     content={"detail": LOCAL_HOST_FORBIDDEN_DETAIL},
                 )
             return None
 
-        if self.is_loopback_request(request):
+        if self.is_trusted_loopback_request(request):
             return None
 
         path = request.url.path
@@ -364,6 +382,7 @@ class SecurityMiddleware:
 
 __all__ = [
     "ALLOWED_LOCAL_HOSTS",
+    "INVALID_HOST_DETAIL",
     "LAN_AUTH_REQUIRED_DETAIL",
     "LAN_READONLY_DETAIL",
     "LAN_SESSION_COOKIE_NAME",

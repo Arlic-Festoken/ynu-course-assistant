@@ -6,12 +6,15 @@ import socket
 import threading
 import webbrowser
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import uvicorn
 
 from ynu_course_assistant.config import AppConfig
+from ynu_course_assistant.engine.notifier import EventBus
 from ynu_course_assistant.web.app import create_app
+from ynu_course_assistant.web.security import is_loopback_ip
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -29,8 +32,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--port",
         type=int,
-        default=8765,
-        help="本地 Web 服务端口（默认 8765）",
+        default=None,
+        help="本地 Web 服务端口（默认 8765，也可通过 YNU_ASSIST_PORT 配置）",
     )
     parser.add_argument(
         "--lan",
@@ -171,9 +174,30 @@ def format_startup_banner(
     return "\n".join(lines)
 
 
+def _is_loopback_bind_host(host: str) -> bool:
+    cleaned = host.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    return is_loopback_ip(cleaned)
+
+
+class GracefulUvicornServer(uvicorn.Server):
+    """Uvicorn server that closes the SSE EventBus immediately on exit signal."""
+
+    def __init__(self, config: uvicorn.Config, event_bus: EventBus) -> None:
+        super().__init__(config)
+        self._event_bus = event_bus
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        self._event_bus.close()
+        super().handle_exit(sig, frame)
+
+
 def config_from_args(args: argparse.Namespace) -> AppConfig:
     """Construct a validated AppConfig from parsed CLI arguments."""
-    kwargs: dict[str, Any] = {"port": args.port}
+    kwargs: dict[str, Any] = {}
+    if args.port is not None:
+        kwargs["port"] = args.port
     if args.lan or args.lan_readonly:
         kwargs["lan"] = True
     if args.lan_readonly:
@@ -190,6 +214,12 @@ def config_from_args(args: argparse.Namespace) -> AppConfig:
     config = AppConfig(**kwargs)
     if config.lan and args.host is None and config.host == "127.0.0.1":
         config = config.model_copy(update={"host": "0.0.0.0"})
+
+    if not config.lan and not _is_loopback_bind_host(config.host):
+        raise ValueError(
+            f"非本机监听地址 ({config.host!r}) 必须显式启用局域网保护模式，"
+            "请同时传入 --lan 或 --lan-readonly。"
+        )
     return config
 
 
@@ -197,7 +227,10 @@ def main(argv: list[str] | None = None) -> None:
     """CLI entrypoint for launching the YNU Course Assistant web server."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    config = config_from_args(args)
+    try:
+        config = config_from_args(args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     app = create_app(config)
     runtime = app.state.runtime
@@ -216,19 +249,25 @@ def main(argv: list[str] | None = None) -> None:
         browser_timer.daemon = True
         browser_timer.start()
 
+    uvicorn_config = uvicorn.Config(
+        app,
+        host=config.host,
+        port=config.port,
+        log_level="warning",
+        proxy_headers=False,
+        timeout_graceful_shutdown=3,
+    )
+    server = GracefulUvicornServer(uvicorn_config, runtime.event_bus)
+
     try:
-        uvicorn.run(
-            app,
-            host=config.host,
-            port=config.port,
-            log_level="warning",
-        )
+        server.run()
     finally:
         if browser_timer is not None:
             browser_timer.cancel()
 
 
 __all__ = [
+    "GracefulUvicornServer",
     "build_parser",
     "config_from_args",
     "detect_lan_ipv4",
