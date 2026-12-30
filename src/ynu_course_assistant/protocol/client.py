@@ -5,12 +5,12 @@ import logging
 import re
 import ssl
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 from types import TracebackType
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 from urllib.request import Request as UrllibRequest
 
 import certifi
@@ -71,10 +71,29 @@ AUTH_EXPIRED_KEYWORDS: tuple[str, ...] = (
     "未登录",
     "session",
     "token",
-    "认证",
-    "授权",
-    "过期",
-    "失效",
+    "会话过期",
+    "会话失效",
+    "会话超时",
+    "登录过期",
+    "登录失效",
+    "登录已失效",
+    "登录状态已失效",
+    "身份认证",
+    "重新认证",
+    "认证失效",
+    "认证失败",
+    "未授权",
+    "expired",
+    "invalid token",
+)
+
+_WAF_RATE_LIMIT_KEYWORDS: tuple[str, ...] = (
+    "waf",
+    "too many requests",
+    "频繁",
+    "限流",
+    "安全防护",
+    "风控",
 )
 
 _SECRET_KV_RE = re.compile(
@@ -151,14 +170,22 @@ def _sanitize_detail(
     cleaned = text.strip()
     for secret in secrets:
         if secret:
-            cleaned = cleaned.replace(secret, "[REDACTED]")
-            encoded_secret = quote(secret, safe="")
-            if encoded_secret and encoded_secret != secret:
-                cleaned = cleaned.replace(encoded_secret, "[REDACTED]")
+            for variant in (secret, quote(secret, safe=""), quote_plus(secret)):
+                if variant:
+                    cleaned = cleaned.replace(variant, "[REDACTED]")
     cleaned = _SECRET_KV_RE.sub(r"\1=[REDACTED]", cleaned)
     if len(cleaned) > max_len:
         return f"{cleaned[:max_len]}..."
     return cleaned
+
+
+def _extract_response_cookies(response: httpx.Response) -> dict[str, str]:
+    """Extract cookies safely without httpx.CookieConflict; more-specific path wins."""
+    extracted: dict[str, str] = {}
+    for cookie in sorted(response.cookies.jar, key=lambda c: len(c.path or "")):
+        if cookie.name and cookie.value is not None:
+            extracted[cookie.name] = cookie.value
+    return extracted
 
 
 def _parse_json_dict(response: httpx.Response) -> dict[str, Any] | None:
@@ -391,14 +418,7 @@ class YnuApiClient:
         if status_code in (301, 303, 307, 308) and _contains_auth_keyword(location):
             return True
         if status_code == 403:
-            if _contains_auth_keyword(location) or _contains_auth_keyword(body_text):
-                return True
-            if data is not None:
-                code = _as_str(data.get("code"))
-                msg = _as_str(data.get("msg") or data.get("message"))
-                if code == "-1" or _contains_auth_keyword(msg):
-                    return True
-            return False
+            return _contains_auth_keyword(location) or _contains_auth_keyword(body_text)
 
         if status_code == 200:
             if data is not None:
@@ -499,7 +519,7 @@ class YnuApiClient:
             )
         if idx_resp.headers.get("Date"):
             self._clock_offset_ms = self._extract_clock_offset_ms(idx_resp.headers.get("Date"))
-        cookies.update(dict(idx_resp.cookies))
+        cookies.update(_extract_response_cookies(idx_resp))
 
         # Step 1: request CAPTCHA token (vtoken)
         vcode_url = build_url(self.base_url, VCODE_TOKEN_PATH)
@@ -515,7 +535,7 @@ class YnuApiClient:
                 status_code=None,
                 detail=f"CAPTCHA token request failed: {type(exc).__name__}",
             ) from None
-        cookies.update(dict(vcode_resp.cookies))
+        cookies.update(_extract_response_cookies(vcode_resp))
 
         if self.is_rate_limit_response(
             vcode_resp.status_code,
@@ -562,7 +582,7 @@ class YnuApiClient:
                 status_code=None,
                 detail=f"CAPTCHA image request failed: {type(exc).__name__}",
             ) from None
-        cookies.update(dict(img_resp.cookies))
+        cookies.update(_extract_response_cookies(img_resp))
 
         if img_resp.status_code != 200:
             if self.is_rate_limit_response(
@@ -577,6 +597,20 @@ class YnuApiClient:
             raise UpstreamHttpError(
                 status_code=img_resp.status_code,
                 detail=f"CAPTCHA image endpoint returned HTTP {img_resp.status_code}",
+            )
+        content_type = img_resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if content_type and not (
+            content_type.startswith("image/") or content_type == "application/octet-stream"
+        ):
+            lowered_body = img_resp.text.lower()
+            if any(keyword in lowered_body for keyword in _WAF_RATE_LIMIT_KEYWORDS):
+                raise RateLimitSignal(
+                    status_code=img_resp.status_code,
+                    detail="CAPTCHA image blocked by WAF/rate limit",
+                )
+            raise UpstreamHttpError(
+                status_code=img_resp.status_code,
+                detail=f"CAPTCHA image endpoint returned unexpected Content-Type: {content_type}",
             )
         if not img_resp.content:
             raise UpstreamHttpError(
@@ -654,7 +688,7 @@ class YnuApiClient:
         if not token:
             raise YnuProtocolError("Login response missing session token")
 
-        merged_cookies = {**cookies, **dict(resp.cookies)}
+        merged_cookies = {**cookies, **_extract_response_cookies(resp)}
         return LoginSuccess(
             token=token,
             cookie_weu=merged_cookies.get("_WEU", ""),
@@ -1040,6 +1074,7 @@ class YnuApiClient:
         *,
         student_code: str,
         batch_code: str,
+        between_requests: Callable[[], Awaitable[None]] | None = None,
     ) -> TimetableSnapshot:
         """Fetch read-only arranged and unarranged timetable snapshots."""
         common_params = {
@@ -1053,14 +1088,6 @@ class YnuApiClient:
             is_elective=True,
             params={"timestamp": str(self._now_ms()), **common_params},
         )
-        unarranged_outcome = await self._request_authenticated(
-            "GET",
-            NO_ARRANGED_PATH,
-            creds,
-            is_elective=True,
-            params={"timestamp": str(self._now_ms()), **common_params},
-        )
-
         arranged_payload = arranged_outcome.json_body or {}
         if (
             arranged_payload.get("code") is not None
@@ -1072,6 +1099,17 @@ class YnuApiClient:
                     secrets=(creds.token, creds.cookie_weu, creds.cookie_jsessionid),
                 )
             )
+
+        if between_requests is not None:
+            await between_requests()
+
+        unarranged_outcome = await self._request_authenticated(
+            "GET",
+            NO_ARRANGED_PATH,
+            creds,
+            is_elective=True,
+            params={"timestamp": str(self._now_ms()), **common_params},
+        )
         unarranged_payload = unarranged_outcome.json_body or {}
         if (
             unarranged_payload.get("code") is not None

@@ -718,8 +718,236 @@ async def test_auth_expired_vs_rate_limit_403_classification() -> None:
         await client.aclose()
 
 
+async def test_403_json_mutually_exclusive_and_http200_business_errors() -> None:
+    waf_json = {"code": "-1", "msg": "访问过于频繁"}
+    waf_text = json.dumps(waf_json, ensure_ascii=False)
+    assert YnuApiClient.is_auth_expired_response(403, "", waf_text, waf_json) is False
+    assert YnuApiClient.is_rate_limit_response(403, "", waf_text) is True
+
+    round_expired = {"code": "0", "msg": "该选课轮次已过期"}
+    no_course_perm = {"code": "0", "msg": "未获得该课程选课授权"}
+    assert (
+        YnuApiClient.is_auth_expired_response(
+            200,
+            "",
+            json.dumps(round_expired, ensure_ascii=False),
+            round_expired,
+        )
+        is False
+    )
+    assert (
+        YnuApiClient.is_auth_expired_response(
+            200,
+            "",
+            json.dumps(no_course_perm, ensure_ascii=False),
+            no_course_perm,
+        )
+        is False
+    )
+
+    responses = [
+        httpx.Response(403, json=waf_json),
+        httpx.Response(200, json=round_expired),
+        httpx.Response(200, json=no_course_perm),
+    ]
+    idx = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal idx
+        resp = responses[idx]
+        idx += 1
+        return resp
+
+    client = YnuApiClient(
+        base_url="https://xk.ynu.edu.cn",
+        transport=httpx.MockTransport(handler),
+    )
+    creds = AuthContext(
+        generation=4,
+        token="tok-4",
+        cookie_weu="weu-4",
+        cookie_jsessionid="js-4",
+    )
+    try:
+        with pytest.raises(RateLimitSignal) as rl_exc:
+            await client.list_batches(creds)
+        assert rl_exc.value.status_code == 403
+
+        with pytest.raises(YnuProtocolError, match="该选课轮次已过期") as biz1:
+            await client.list_batches(creds)
+        assert not isinstance(biz1.value, AuthExpiredSignal)
+
+        with pytest.raises(YnuProtocolError, match="未获得该课程选课授权") as biz2:
+            await client.list_batches(creds)
+        assert not isinstance(biz2.value, AuthExpiredSignal)
+    finally:
+        await client.aclose()
+
+
+async def test_cookie_jar_isolation_and_duplicate_path_scoped_set_cookie() -> None:
+    seen_cookies: list[str] = []
+
+    def isolation_handler(request: httpx.Request) -> httpx.Response:
+        seen_cookies.append(request.headers.get("cookie", ""))
+        return httpx.Response(
+            200,
+            json={"code": "1", "dataList": []},
+            headers=[
+                ("set-cookie", "_WEU=leaked-from-server; Path=/"),
+                ("set-cookie", "JSESSIONID=leaked-js; Path=/"),
+            ],
+        )
+
+    client = YnuApiClient(
+        base_url="https://xk.ynu.edu.cn",
+        transport=httpx.MockTransport(isolation_handler),
+    )
+    creds_a = AuthContext(
+        generation=1,
+        token="tok-a",
+        cookie_weu="weu-a",
+        cookie_jsessionid="js-a",
+    )
+    creds_b = AuthContext(
+        generation=2,
+        token="tok-b",
+        cookie_weu="weu-b",
+        cookie_jsessionid="js-b",
+    )
+    try:
+        await client.list_batches(creds_a)
+        assert len(client._client.cookies) == 0
+
+        await client.list_batches(creds_b)
+        assert len(client._client.cookies) == 0
+        assert seen_cookies == [
+            "_WEU=weu-a; JSESSIONID=js-a",
+            "_WEU=weu-b; JSESSIONID=js-b",
+        ]
+    finally:
+        await client.aclose()
+
+    # Duplicate path-scoped Set-Cookie headers (Path=/xsxkapp + Path=/) must avoid CookieConflict
+    def dup_cookie_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("*default/index.do"):
+            return httpx.Response(
+                200,
+                text="ok",
+                headers=[
+                    ("set-cookie", "JSESSIONID=scoped-init; Path=/xsxkapp"),
+                    ("set-cookie", "JSESSIONID=root-init; Path=/"),
+                ],
+            )
+        if path.endswith("/student/4/vcode.do"):
+            return httpx.Response(
+                200,
+                json={"code": "1", "data": {"token": "vt-dup"}},
+                headers=[
+                    ("set-cookie", "JSESSIONID=scoped-vcode; Path=/xsxkapp"),
+                    ("set-cookie", "JSESSIONID=root-vcode; Path=/"),
+                ],
+            )
+        if path.endswith("/student/vcode/image.do"):
+            return httpx.Response(
+                200,
+                content=PNG_MAGIC + b"payload",
+                headers={"content-type": "image/png"},
+            )
+        if path.endswith("/student/check/login.do"):
+            return httpx.Response(
+                200,
+                json={"code": "1", "data": {"token": "tok-dup"}},
+                headers=[
+                    ("set-cookie", "JSESSIONID=scoped-login; Path=/xsxkapp"),
+                    ("set-cookie", "JSESSIONID=root-login; Path=/"),
+                    ("set-cookie", "_WEU=scoped-weu; Path=/xsxkapp"),
+                    ("set-cookie", "_WEU=root-weu; Path=/"),
+                ],
+            )
+        return httpx.Response(404, text="not found")
+
+    dup_client = YnuApiClient(
+        base_url="https://xk.ynu.edu.cn",
+        transport=httpx.MockTransport(dup_cookie_handler),
+    )
+    try:
+        captcha = await dup_client.fetch_captcha()
+        assert captcha.cookies["JSESSIONID"] == "scoped-vcode"
+        login = await dup_client.submit_login(
+            vtoken=captcha.vtoken,
+            cookies=captcha.cookies,
+            student_code="2023100001",
+            password="ValidPass#1",
+            verify_code="1234",
+        )
+        assert login.cookie_jsessionid == "scoped-login"
+        assert login.cookie_weu == "scoped-weu"
+    finally:
+        await dup_client.aclose()
+
+
+async def test_submit_login_http_errors_and_quote_plus_redaction() -> None:
+    secret_with_spaces = "My Pass! 99"
+    responses = [
+        httpx.Response(429, text="Too Many Requests"),
+        httpx.Response(403, text="访问过于频繁，触发安全防护(WAF)"),
+        httpx.Response(503, text="Service Unavailable"),
+        httpx.Response(200, text="<html><body>Not JSON</body></html>"),
+        httpx.Response(
+            200,
+            json={
+                "code": "0",
+                "msg": "密码错误: My+Pass%21+99 / My%20Pass%21%2099 / My Pass! 99",
+            },
+        ),
+    ]
+    idx = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal idx
+        resp = responses[idx]
+        idx += 1
+        return resp
+
+    client = YnuApiClient(
+        base_url="https://xk.ynu.edu.cn",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        with pytest.raises(RateLimitSignal) as rl429:
+            await client.submit_login("vt", {}, "2023100001", secret_with_spaces, "1234")
+        assert rl429.value.status_code == 429
+
+        with pytest.raises(RateLimitSignal) as rl403:
+            await client.submit_login("vt", {}, "2023100001", secret_with_spaces, "1234")
+        assert rl403.value.status_code == 403
+
+        with pytest.raises(UpstreamHttpError) as err503:
+            await client.submit_login("vt", {}, "2023100001", secret_with_spaces, "1234")
+        assert err503.value.status_code == 503
+
+        with pytest.raises(UpstreamHttpError) as err_nonjson:
+            await client.submit_login("vt", {}, "2023100001", secret_with_spaces, "1234")
+        assert err_nonjson.value.status_code == 200
+
+        with pytest.raises(YnuProtocolError) as err_pwd:
+            await client.submit_login("vt", {}, "2023100001", secret_with_spaces, "1234")
+        msg = str(err_pwd.value)
+        assert secret_with_spaces not in msg
+        assert "My+Pass%21+99" not in msg
+        assert "My%20Pass%21%2099" not in msg
+    finally:
+        await client.aclose()
+
+
 async def test_fetch_captcha_rate_limit_classification() -> None:
-    def make_client(image_status: int, image_body: str) -> YnuApiClient:
+    def make_client(
+        image_status: int,
+        image_body: str,
+        *,
+        content_type: str = "text/plain",
+    ) -> YnuApiClient:
         def handler(request: httpx.Request) -> httpx.Response:
             path = request.url.path
             if path.endswith("*default/index.do"):
@@ -727,7 +955,11 @@ async def test_fetch_captcha_rate_limit_classification() -> None:
             if path.endswith("/student/4/vcode.do"):
                 return httpx.Response(200, json={"code": "1", "data": {"token": "vt-rate"}})
             if path.endswith("/student/vcode/image.do"):
-                return httpx.Response(image_status, text=image_body)
+                return httpx.Response(
+                    image_status,
+                    text=image_body,
+                    headers={"content-type": content_type},
+                )
             return httpx.Response(404, text="not found")
 
         return YnuApiClient(
@@ -754,6 +986,119 @@ async def test_fetch_captcha_rate_limit_classification() -> None:
         assert err_exc.value.status_code == 500
     finally:
         await err_client.aclose()
+
+    # HTTP 200 non-image HTML response must be rejected (not returned as image_bytes)
+    html_client = make_client(
+        200,
+        "<html><body>Service Maintenance</body></html>",
+        content_type="text/html; charset=utf-8",
+    )
+    try:
+        with pytest.raises(UpstreamHttpError) as html_exc:
+            await html_client.fetch_captcha()
+        assert html_exc.value.status_code == 200
+    finally:
+        await html_client.aclose()
+
+    waf_html_client = make_client(
+        200,
+        "<html><body>访问过于频繁，触发安全防护(WAF)</body></html>",
+        content_type="text/html; charset=utf-8",
+    )
+    try:
+        with pytest.raises(RateLimitSignal) as waf_exc:
+            await waf_html_client.fetch_captcha()
+        assert waf_exc.value.status_code == 200
+    finally:
+        await waf_html_client.aclose()
+
+
+async def test_get_timetable_validates_first_and_paces_between_requests() -> None:
+    events: list[str] = []
+
+    def success_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/elective/teachingTime.do"):
+            events.append("teachingTime")
+            return httpx.Response(
+                200,
+                json={
+                    "code": "1",
+                    "dataList": [
+                        {
+                            "dayOfWeek": 2,
+                            "beginSection": 3,
+                            "endSection": 4,
+                            "courseName": "线性代数",
+                            "teacherName": "刘老师",
+                            "teachingPlace": "格物楼1203",
+                            "weekName": "1-16周",
+                        }
+                    ],
+                },
+            )
+        if request.url.path.endswith("/elective/noArranged.do"):
+            events.append("noArranged")
+            return httpx.Response(
+                200,
+                json={"code": "1", "dataList": [{"courseName": "劳动实践"}]},
+            )
+        return httpx.Response(404, text="not found")
+
+    async def pace() -> None:
+        events.append("pace")
+
+    creds = AuthContext(
+        generation=1,
+        token="tok-tt",
+        cookie_weu="weu-tt",
+        cookie_jsessionid="js-tt",
+    )
+    client = YnuApiClient(
+        base_url="https://xk.ynu.edu.cn",
+        transport=httpx.MockTransport(success_handler),
+    )
+    try:
+        snap = await client.get_timetable(
+            creds,
+            student_code="2023100001",
+            batch_code="B1",
+            between_requests=pace,
+        )
+        assert events == ["teachingTime", "pace", "noArranged"]
+        assert len(snap.arranged) == 1
+        assert snap.arranged[0].course_name == "线性代数"
+        assert snap.unarranged == [{"courseName": "劳动实践"}]
+    finally:
+        await client.aclose()
+
+    # If teachingTime.do fails with code != "1", neither between_requests nor noArranged.do runs
+    fail_events: list[str] = []
+
+    def fail_first_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/elective/teachingTime.do"):
+            fail_events.append("teachingTime")
+            return httpx.Response(200, json={"code": "0", "msg": "课表暂未开放"})
+        fail_events.append("noArranged")
+        return httpx.Response(200, json={"code": "1", "dataList": []})
+
+    async def fail_pace() -> None:
+        fail_events.append("pace")
+
+    fail_client = YnuApiClient(
+        base_url="https://xk.ynu.edu.cn",
+        transport=httpx.MockTransport(fail_first_handler),
+    )
+    try:
+        with pytest.raises(YnuProtocolError, match="课表暂未开放"):
+            await fail_client.get_timetable(
+                creds,
+                student_code="2023100001",
+                batch_code="B1",
+                between_requests=fail_pace,
+            )
+        assert fail_events == ["teachingTime"]
+    finally:
+        await fail_client.aclose()
 
 
 async def test_mock_server_admin_hooks() -> None:
