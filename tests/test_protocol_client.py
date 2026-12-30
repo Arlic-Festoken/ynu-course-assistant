@@ -606,6 +606,42 @@ async def test_auth_expired_vs_rate_limit_403_classification() -> None:
 
     assert YnuApiClient.is_rate_limit_response(429, "", "Too Many Requests") is True
     assert YnuApiClient.is_auth_expired_response(429, "", "Too Many Requests", None) is False
+    assert (
+        YnuApiClient.is_auth_expired_response(
+            429,
+            "",
+            '{"code": "-1", "msg": "Too Many Requests"}',
+            {"code": "-1", "msg": "Too Many Requests"},
+        )
+        is False
+    )
+    assert (
+        YnuApiClient.is_auth_expired_response(
+            429,
+            "",
+            '{"code": "0", "msg": "token rate limit"}',
+            {"code": "0", "msg": "token rate limit"},
+        )
+        is False
+    )
+    assert (
+        YnuApiClient.is_auth_expired_response(
+            500,
+            "",
+            '{"code": "-1", "msg": "Internal Server Error"}',
+            {"code": "-1", "msg": "Internal Server Error"},
+        )
+        is False
+    )
+    assert (
+        YnuApiClient.is_auth_expired_response(
+            503,
+            "",
+            '{"code": "0", "msg": "session backend unavailable"}',
+            {"code": "0", "msg": "session backend unavailable"},
+        )
+        is False
+    )
 
     # End-to-end exception raising through YnuApiClient
     responses = [
@@ -615,6 +651,9 @@ async def test_auth_expired_vs_rate_limit_403_classification() -> None:
         httpx.Response(302, headers={"Location": "https://xk.ynu.edu.cn/login"}),
         httpx.Response(200, json={"code": "-1", "msg": "未登录"}),
         httpx.Response(429, text="Too Many Requests"),
+        httpx.Response(429, json={"code": "-1", "msg": "Too Many Requests"}),
+        httpx.Response(429, json={"code": "0", "msg": "token rate limit"}),
+        httpx.Response(500, json={"code": "-1", "msg": "Internal Error"}),
         httpx.Response(502, text="Bad Gateway"),
     ]
     idx = 0
@@ -660,11 +699,61 @@ async def test_auth_expired_vs_rate_limit_403_classification() -> None:
             await client.list_batches(creds)
         assert rl429.value.status_code == 429
 
+        with pytest.raises(RateLimitSignal) as rl429_json:
+            await client.list_batches(creds)
+        assert rl429_json.value.status_code == 429
+
+        with pytest.raises(RateLimitSignal) as rl429_token_msg:
+            await client.list_batches(creds)
+        assert rl429_token_msg.value.status_code == 429
+
+        with pytest.raises(UpstreamHttpError) as err500_json:
+            await client.list_batches(creds)
+        assert err500_json.value.status_code == 500
+
         with pytest.raises(UpstreamHttpError) as err502:
             await client.list_batches(creds)
         assert err502.value.status_code == 502
     finally:
         await client.aclose()
+
+
+async def test_fetch_captcha_rate_limit_classification() -> None:
+    def make_client(image_status: int, image_body: str) -> YnuApiClient:
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path.endswith("*default/index.do"):
+                return httpx.Response(200, text="ok")
+            if path.endswith("/student/4/vcode.do"):
+                return httpx.Response(200, json={"code": "1", "data": {"token": "vt-rate"}})
+            if path.endswith("/student/vcode/image.do"):
+                return httpx.Response(image_status, text=image_body)
+            return httpx.Response(404, text="not found")
+
+        return YnuApiClient(
+            base_url="https://xk.ynu.edu.cn",
+            transport=httpx.MockTransport(handler),
+        )
+
+    for status_code, body in (
+        (429, "Too Many Requests"),
+        (403, "访问过于频繁，触发安全防护(WAF)"),
+    ):
+        client = make_client(status_code, body)
+        try:
+            with pytest.raises(RateLimitSignal) as rl_exc:
+                await client.fetch_captcha()
+            assert rl_exc.value.status_code == status_code
+        finally:
+            await client.aclose()
+
+    err_client = make_client(500, "Internal Server Error")
+    try:
+        with pytest.raises(UpstreamHttpError) as err_exc:
+            await err_client.fetch_captcha()
+        assert err_exc.value.status_code == 500
+    finally:
+        await err_client.aclose()
 
 
 async def test_mock_server_admin_hooks() -> None:

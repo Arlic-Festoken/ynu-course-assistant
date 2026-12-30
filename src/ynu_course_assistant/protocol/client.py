@@ -400,17 +400,19 @@ class YnuApiClient:
                     return True
             return False
 
-        if data is not None:
-            code = _as_str(data.get("code"))
-            if code == "-1":
-                return True
-            if code != "1":
-                msg = _as_str(data.get("msg") or data.get("message"))
-                if _contains_auth_keyword(msg):
+        if status_code == 200:
+            if data is not None:
+                code = _as_str(data.get("code"))
+                if code == "-1":
                     return True
-            return False
+                if code != "1":
+                    msg = _as_str(data.get("msg") or data.get("message"))
+                    if _contains_auth_keyword(msg):
+                        return True
+                return False
+            return _contains_auth_keyword(body_text)
 
-        return status_code == 200 and _contains_auth_keyword(body_text)
+        return False
 
     @staticmethod
     def is_rate_limit_response(
@@ -481,6 +483,15 @@ class YnuApiClient:
                 status_code=None,
                 detail=f"CAPTCHA init request failed: {type(exc).__name__}",
             ) from None
+        if self.is_rate_limit_response(
+            idx_resp.status_code,
+            idx_resp.headers.get("Location", ""),
+            idx_resp.text,
+        ):
+            raise RateLimitSignal(
+                status_code=idx_resp.status_code,
+                detail=f"CAPTCHA init rate limited (HTTP {idx_resp.status_code})",
+            )
         if idx_resp.status_code >= 500:
             raise UpstreamHttpError(
                 status_code=idx_resp.status_code,
@@ -553,10 +564,24 @@ class YnuApiClient:
             ) from None
         cookies.update(dict(img_resp.cookies))
 
-        if img_resp.status_code != 200 or not img_resp.content:
+        if img_resp.status_code != 200:
+            if self.is_rate_limit_response(
+                img_resp.status_code,
+                img_resp.headers.get("Location", ""),
+                img_resp.text,
+            ):
+                raise RateLimitSignal(
+                    status_code=img_resp.status_code,
+                    detail=f"CAPTCHA image rate limited (HTTP {img_resp.status_code})",
+                )
             raise UpstreamHttpError(
                 status_code=img_resp.status_code,
                 detail=f"CAPTCHA image endpoint returned HTTP {img_resp.status_code}",
+            )
+        if not img_resp.content:
+            raise UpstreamHttpError(
+                status_code=img_resp.status_code,
+                detail="CAPTCHA image endpoint returned empty body",
             )
         return CaptchaPayload(
             vtoken=vtoken,
