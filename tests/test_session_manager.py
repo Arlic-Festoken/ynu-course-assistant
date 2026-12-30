@@ -18,6 +18,8 @@ from ynu_course_assistant.engine import (
     ChallengeInvalidError,
     EventBus,
     Notifier,
+    Priority,
+    RateLimiter,
     SessionManager,
     SessionNotActiveError,
     SessionSnapshot,
@@ -932,3 +934,91 @@ async def test_event_bus_multi_subscriber_fanout_and_cancelled_reader_unsubscrib
         assert bus.subscriber_count == 0
     finally:
         bus.close()
+
+
+async def test_heartbeat_respects_skip_guard_and_acquires_rate_limiter(
+    tmp_data_dir: Path,
+    state_db: StateDB,
+    session_store: SessionStore,
+) -> None:
+    now = [100.0]
+    acquires: list[Priority] = []
+
+    class _TrackingRateLimiter(RateLimiter):
+        def __init__(self) -> None:
+            super().__init__(
+                poll_interval_min_sec=10.0,
+                poll_interval_max_sec=18.0,
+                min_request_gap_sec=2.0,
+                clock=lambda: now[0],
+                sleeper=self._fake_sleep,
+            )
+
+        async def _fake_sleep(self, seconds: float) -> None:
+            now[0] += seconds
+            await asyncio.sleep(0)
+
+        async def acquire(
+            self,
+            priority: Priority = "monitor",
+            cancel_event: asyncio.Event | None = None,
+        ) -> None:
+            await super().acquire(priority=priority, cancel_event=cancel_event)
+            acquires.append(priority)
+
+    cfg = AppConfig(data_dir=tmp_data_dir, mock=True, heartbeat_interval_sec=60.0)
+    bus = EventBus()
+    client, mock_state = _make_mock_client()
+    limiter = _TrackingRateLimiter()
+    skip_primary = [True]
+    skip_secondary = [False]
+
+    manager = SessionManager(
+        config=cfg,
+        client=client,
+        session_store=session_store,
+        db=state_db,
+        event_bus=bus,
+        clock=lambda: now[0],
+        heartbeat_idle_threshold_sec=55.0,
+        rate_limiter=limiter,
+        should_skip_heartbeat=lambda: skip_primary[0],
+    )
+    manager.register_heartbeat_guard(lambda: skip_secondary[0])
+
+    try:
+        await _login_via_manager(manager)
+        probes_after_login = _batch_probe_count(mock_state)
+
+        # Idle >= 55s, but primary guard is True -> must skip without acquiring or probing.
+        now[0] = 170.0
+        await manager._heartbeat_tick()
+        assert _batch_probe_count(mock_state) == probes_after_login
+        assert acquires == []
+
+        # Primary guard False, secondary registered guard True -> must still skip.
+        skip_primary[0] = False
+        skip_secondary[0] = True
+        await manager._heartbeat_tick()
+        assert _batch_probe_count(mock_state) == probes_after_login
+        assert acquires == []
+
+        # Both guards False -> acquires RateLimiter("monitor"), probes once, records success.
+        skip_secondary[0] = False
+        limiter.record_rate_limit()
+        assert limiter.consecutive_rate_limits == 1
+        await manager._heartbeat_tick()
+        assert acquires == ["monitor"]
+        assert _batch_probe_count(mock_state) == probes_after_login + 1
+        assert limiter.consecutive_rate_limits == 0
+
+        # When heartbeat probe receives WAF 403 -> RateLimiter records rate limit!
+        mock_state.set_rate_limit_responses(1)
+        now[0] = 240.0
+        await manager._heartbeat_tick()
+        assert acquires == ["monitor", "monitor"]
+        assert limiter.consecutive_rate_limits == 1
+    finally:
+        await manager.stop_heartbeat()
+        bus.close()
+        await client.aclose()

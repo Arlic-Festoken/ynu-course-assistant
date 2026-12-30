@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -139,7 +140,7 @@ def test_db_watch_items_batch_mismatch_and_conflict_retirement(tmp_path: Path) -
         # Verify POSIX 0600 permissions and WAL mode
         if os.name == "posix":
             assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
-        with sqlite3.connect(db_path) as check_conn:
+        with contextlib.closing(sqlite3.connect(db_path)) as check_conn:
             journal_mode = check_conn.execute("PRAGMA journal_mode").fetchone()[0]
             assert str(journal_mode).lower() == "wal"
 
@@ -289,7 +290,7 @@ def test_db_audit_logs_prune(tmp_path: Path) -> None:
 
         # Age-based pruning removes rows older than max_days
         old_ts = (datetime.now(UTC) - timedelta(days=10)).isoformat()
-        with sqlite3.connect(tmp_path / "state.db") as conn:
+        with contextlib.closing(sqlite3.connect(tmp_path / "state.db")) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO audit_logs (
@@ -299,7 +300,6 @@ def test_db_audit_logs_prune(tmp_path: Path) -> None:
                 """,
                 (old_ts,),
             )
-            conn.commit()
         aged_removed = db.prune_logs(max_rows=2000, max_days=7)
         assert aged_removed == 1
 

@@ -346,6 +346,22 @@ class StateDB:
             ).fetchone()
             return self._row_to_watch_item(row) if row is not None else None
 
+    def get_watch_item_by_key(
+        self,
+        batch_code: str,
+        teaching_class_id: str,
+    ) -> WatchItemRecord | None:
+        with self._lock:
+            conn = self._connect()
+            row = conn.execute(
+                """
+                SELECT * FROM watch_items
+                WHERE batch_code = ? AND teaching_class_id = ?
+                """,
+                (batch_code, teaching_class_id),
+            ).fetchone()
+            return self._row_to_watch_item(row) if row is not None else None
+
     def update_watch_status(
         self,
         item_id: int,

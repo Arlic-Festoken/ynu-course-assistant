@@ -66,25 +66,42 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 AUTH_EXPIRED_KEYWORDS: tuple[str, ...] = (
-    "login",
-    "登录",
     "未登录",
-    "session",
-    "token",
-    "会话过期",
-    "会话失效",
-    "会话超时",
+    "请重新登录",
+    "请先登录",
+    "重新登录",
     "登录过期",
+    "登录已过期",
     "登录失效",
     "登录已失效",
     "登录状态已失效",
+    "登录超时",
+    "会话过期",
+    "会话已过期",
+    "会话失效",
+    "会话已失效",
+    "会话超时",
+    "token过期",
+    "token已过期",
+    "token失效",
+    "token已失效",
+    "token无效",
     "身份认证",
     "重新认证",
     "认证失效",
     "认证失败",
     "未授权",
-    "expired",
+    "session expired",
+    "session timeout",
+    "token expired",
     "invalid token",
+    "login required",
+    "not logged in",
+)
+
+_AUTH_REDIRECT_LOCATION_KEYWORDS: tuple[str, ...] = (
+    "login",
+    "index.do",
 )
 
 _WAF_RATE_LIMIT_KEYWORDS: tuple[str, ...] = (
@@ -161,6 +178,16 @@ def _contains_auth_keyword(text: str) -> bool:
     return any(keyword in lowered for keyword in AUTH_EXPIRED_KEYWORDS)
 
 
+def _is_auth_redirect_location(location: str) -> bool:
+    if not location:
+        return False
+    lowered = location.lower()
+    return (
+        any(keyword in lowered for keyword in _AUTH_REDIRECT_LOCATION_KEYWORDS)
+        or _contains_auth_keyword(location)
+    )
+
+
 def _sanitize_detail(
     text: str,
     *,
@@ -170,7 +197,9 @@ def _sanitize_detail(
     cleaned = text.strip()
     for secret in secrets:
         if secret:
-            for variant in (secret, quote(secret, safe=""), quote_plus(secret)):
+            for variant in dict.fromkeys(
+                (secret, quote(secret, safe=""), quote_plus(secret))
+            ):
                 if variant:
                     cleaned = cleaned.replace(variant, "[REDACTED]")
     cleaned = _SECRET_KV_RE.sub(r"\1=[REDACTED]", cleaned)
@@ -415,10 +444,10 @@ class YnuApiClient:
         """Classify whether an upstream HTTP/JSON response signals session expiration."""
         if status_code in (302, 401):
             return True
-        if status_code in (301, 303, 307, 308) and _contains_auth_keyword(location):
+        if status_code in (301, 303, 307, 308) and _is_auth_redirect_location(location):
             return True
         if status_code == 403:
-            return _contains_auth_keyword(location) or _contains_auth_keyword(body_text)
+            return _is_auth_redirect_location(location) or _contains_auth_keyword(body_text)
 
         if status_code == 200:
             if data is not None:
@@ -444,7 +473,9 @@ class YnuApiClient:
         if status_code == 429:
             return True
         if status_code == 403:
-            return not (_contains_auth_keyword(location) or _contains_auth_keyword(body_text))
+            return not (
+                _is_auth_redirect_location(location) or _contains_auth_keyword(body_text)
+            )
         return False
 
     async def probe_reachability(self) -> tuple[bool, int | None, float, int, str]:

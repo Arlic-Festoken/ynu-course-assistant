@@ -29,6 +29,7 @@ from ynu_course_assistant.engine import (
     EventBus,
     MonitorSnapshot,
     MonitorStartError,
+    MonitorState,
     PreflightReport,
     RateLimiter,
     SessionManager,
@@ -319,6 +320,7 @@ def create_app(
         session_store=session_store,
         db=db,
         event_bus=event_bus,
+        rate_limiter=effective_rate_limiter,
     )
     monitor = CourseMonitor(
         config=config,
@@ -329,6 +331,16 @@ def create_app(
         event_bus=event_bus,
         verify_interval_sec=monitor_verify_interval_sec,
     )
+
+    def _should_skip_heartbeat() -> bool:
+        mon_snap = monitor.snapshot()
+        return (
+            mon_snap.state == MonitorState.PAUSED_RATE_LIMITED
+            or mon_snap.backoff_until is not None
+            or effective_rate_limiter.consecutive_rate_limits > 0
+        )
+
+    session_manager.register_heartbeat_guard(_should_skip_heartbeat)
     security = LanAuthGuard(config, pin=lan_pin, clock=security_clock)
 
     runtime = AppRuntime(
@@ -347,6 +359,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         db.init_schema()
+        try:
+            db.prune_logs()
+        except Exception:
+            logger.warning("Failed to prune audit logs during startup", exc_info=True)
         _restore_poll_interval_prefs(db, effective_rate_limiter)
         try:
             await session_manager.restore_from_disk()
@@ -489,6 +505,14 @@ def create_app(
 
     @app.post("/api/auth/login", response_model=SessionSnapshot)
     async def api_auth_login(body: LoginRequest) -> SessionSnapshot:
+        prior_student = session_manager.snapshot().student_code.strip()
+        next_student = body.student_code.strip()
+        switching_account = bool(
+            prior_student and next_student and prior_student != next_student
+        )
+        if switching_account:
+            await monitor.pause("切换账号，已自动暂停监控")
+
         await effective_rate_limiter.acquire("interactive")
         try:
             snap = await session_manager.submit_login(
@@ -509,6 +533,16 @@ def create_app(
         except YnuProtocolError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         effective_rate_limiter.record_success()
+        if switching_account:
+            db.append_log(
+                level="WARN",
+                event_type="account_switch",
+                message="检测到切换账号登录，已自动暂停监控，请核对待抢清单后再手动启动",
+                details={
+                    "previous_student_code": prior_student,
+                    "new_student_code": snap.student_code,
+                },
+            )
         return snap
 
     @app.post("/api/auth/logout", response_model=SessionSnapshot)
@@ -699,6 +733,27 @@ def create_app(
                 status_code=400,
                 detail="未指定选课轮次且当前无活动登录轮次，请先登录或提供 batch_code",
             )
+
+        existing = db.get_watch_item_by_key(resolved_batch, teaching_class_id)
+        if existing is not None:
+            if existing.status == WatchStatus.CONFIRMED:
+                raise HTTPException(
+                    status_code=409,
+                    detail="该教学班已抢到并保留，无需重复添加",
+                )
+            if existing.status in (WatchStatus.BLOCKED, WatchStatus.RETIRED_BY_CONFLICT):
+                raise HTTPException(
+                    status_code=409,
+                    detail="该教学班当前处于已屏蔽/同组已停状态，请使用「恢复监控 / 重试」重新启用",
+                )
+            if existing.status == WatchStatus.STALE_BATCH:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "该教学班当前处于旧批次状态，请使用「恢复监控 / 重试」"
+                        "或移除后再重新添加"
+                    ),
+                )
 
         conflict_group_id = (body.conflict_group_id or "").strip() or None
         record = db.upsert_watch_item(

@@ -15,7 +15,7 @@ from ynu_course_assistant.storage.session_store import SessionStore
 def clean_ynu_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Isolate config tests from shell YNU_ASSIST_* env vars and local .env files."""
     for key in list(os.environ):
-        if key.startswith("YNU_ASSIST_"):
+        if key.upper().startswith("YNU_ASSIST_"):
             monkeypatch.delenv(key, raising=False)
     monkeypatch.chdir(tmp_path)
 

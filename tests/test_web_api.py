@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import signal
 import socket
+import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +25,10 @@ from ynu_course_assistant.cli import (
 )
 from ynu_course_assistant.cli import main as cli_main
 from ynu_course_assistant.config import AppConfig
+from ynu_course_assistant.engine import MonitorState
 from ynu_course_assistant.engine.rate_limiter import Priority, RateLimiter
 from ynu_course_assistant.mock_server import VALID_MOCK_CAPTCHA
-from ynu_course_assistant.storage.db import WatchStatus
+from ynu_course_assistant.storage.db import StateDB, WatchStatus
 from ynu_course_assistant.web import create_app
 
 
@@ -1064,3 +1068,181 @@ def test_cli_main_graceful_exit_and_detect_lan_ipv4(
 
     monkeypatch.setattr(socket, "socket", _raise_oserror)
     assert detect_lan_ipv4() == "127.0.0.1"
+
+
+async def test_watch_create_rejects_blocked_retired_confirmed_and_recovers_via_retry(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    cfg = AppConfig(data_dir=tmp_data_dir, mock=True, lan=False)
+    limiter = _RecordingRateLimiter()
+    async with _running_app(cfg, rate_limiter=limiter) as app, _make_client(app) as client:
+        await _login_via_api(client)
+        payload = {
+            "teaching_class_id": "TC_XGXK_001",
+            "course_number": "GE101",
+            "course_name": "云南民族文化赏析",
+            "teacher_name": "周琳",
+            "course_type_code": "XGXK",
+            "teaching_place": "呈贡校区 文汇楼1201",
+            "credit": "2.0",
+        }
+        created = await client.post("/api/watch", json=payload)
+        assert created.status_code == 201
+        item_id = int(created.json()["id"])
+
+        db = app.state.runtime.db
+
+        def _watch_added_count() -> int:
+            return sum(1 for row in db.list_logs(limit=200) if row.event_type == "watch_added")
+
+        initial_added_logs = _watch_added_count()
+        assert initial_added_logs == 1
+
+        # 1. BLOCKED item: POST /api/watch returns 409 without false audit log; retry recovers.
+        db.update_watch_status(item_id, WatchStatus.BLOCKED, message="学分超限")
+        blocked_resp = await client.post("/api/watch", json=payload)
+        assert blocked_resp.status_code == 409
+        blocked_detail = blocked_resp.json()["detail"]
+        assert "恢复监控" in blocked_detail or "重试" in blocked_detail
+        item_after_blocked = db.get_watch_item(item_id)
+        assert item_after_blocked is not None
+        assert item_after_blocked.status == WatchStatus.BLOCKED
+        assert _watch_added_count() == initial_added_logs
+
+        retry_from_blocked = await client.post(f"/api/watch/{item_id}/retry")
+        assert retry_from_blocked.status_code == 200
+        assert retry_from_blocked.json()["status"] == "WATCHING"
+
+        # 2. RETIRED_BY_CONFLICT item: POST /api/watch returns 409; retry recovers.
+        db.update_watch_status(item_id, WatchStatus.RETIRED_BY_CONFLICT, message="同组已停")
+        retired_resp = await client.post("/api/watch", json=payload)
+        assert retired_resp.status_code == 409
+        retired_detail = retired_resp.json()["detail"]
+        assert "恢复监控" in retired_detail or "重试" in retired_detail
+        item_after_retired = db.get_watch_item(item_id)
+        assert item_after_retired is not None
+        assert item_after_retired.status == WatchStatus.RETIRED_BY_CONFLICT
+        assert _watch_added_count() == initial_added_logs
+
+        retry_from_retired = await client.post(f"/api/watch/{item_id}/retry")
+        assert retry_from_retired.status_code == 200
+        assert retry_from_retired.json()["status"] == "WATCHING"
+
+        # 3. CONFIRMED item: POST /api/watch returns 409 without false audit log.
+        db.update_watch_status(item_id, WatchStatus.CONFIRMED, message="已核实选课成功")
+        confirmed_resp = await client.post("/api/watch", json=payload)
+        assert confirmed_resp.status_code == 409
+        assert "已抢到" in confirmed_resp.json()["detail"]
+        item_after_confirmed = db.get_watch_item(item_id)
+        assert item_after_confirmed is not None
+        assert item_after_confirmed.status == WatchStatus.CONFIRMED
+        assert _watch_added_count() == initial_added_logs
+
+
+async def test_account_switch_via_login_pauses_running_monitor(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    cfg = AppConfig(data_dir=tmp_data_dir, mock=True, lan=False)
+    limiter = _RecordingRateLimiter()
+    async with _running_app(cfg, rate_limiter=limiter) as app, _make_client(app) as client:
+        snap_a = await _login_via_api(client, student_code="20231001001")
+        assert snap_a["student_code"] == "20231001001"
+
+        watch_resp = await client.post(
+            "/api/watch",
+            json={
+                "teaching_class_id": "TC_XGXK_001",
+                "course_number": "GE101",
+                "course_name": "云南民族文化赏析",
+                "teacher_name": "周琳",
+                "course_type_code": "XGXK",
+                "credit": "2.0",
+            },
+        )
+        assert watch_resp.status_code == 201
+
+        start_resp = await client.post("/api/monitor/start")
+        assert start_resp.status_code == 200
+        assert start_resp.json()["state"] == "RUNNING"
+
+        # Switch directly to Student B via POST /api/auth/login without logging out first.
+        snap_b = await _login_via_api(client, student_code="20231002002")
+        assert snap_b["student_code"] == "20231002002"
+
+        mon_status = await client.get("/api/monitor/status")
+        assert mon_status.status_code == 200
+        mon_data = mon_status.json()
+        assert mon_data["state"] == "PAUSED_MANUAL"
+        assert "切换账号" in mon_data["pause_reason"]
+
+        logs = app.state.runtime.db.list_logs(limit=50)
+        assert any(row.event_type == "account_switch" and row.level == "WARN" for row in logs)
+
+
+async def test_lifespan_prunes_logs_wires_heartbeat_guard_and_hardens_cli_security(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    # Seed an ancient (> 7 days) audit log row before booting the app.
+    pre_db = StateDB(tmp_data_dir / "state.db")
+    pre_db.init_schema()
+    try:
+        old_ts = (datetime.now(UTC) - timedelta(days=10)).isoformat()
+        with contextlib.closing(sqlite3.connect(tmp_data_dir / "state.db")) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO audit_logs (
+                    ts, level, event_type, teaching_class_id, message, details_json
+                )
+                VALUES (?, 'INFO', 'ANCIENT_TEST', NULL, 'must be pruned', '{}')
+                """,
+                (old_ts,),
+            )
+    finally:
+        pre_db.close()
+
+    cfg = AppConfig(data_dir=tmp_data_dir, mock=True, lan=False)
+    limiter = _RecordingRateLimiter()
+    async with _running_app(cfg, rate_limiter=limiter) as app:
+        runtime = app.state.runtime
+        # 1. Ancient audit log pruned during lifespan startup.
+        logs = runtime.db.list_logs(limit=50)
+        assert not any(row.event_type == "ANCIENT_TEST" for row in logs)
+
+        # 2. SessionManager shares RateLimiter and skips heartbeat on rate limits.
+        assert runtime.session_manager._rate_limiter is limiter
+        assert runtime.session_manager._should_skip_heartbeat() is False
+        limiter.record_rate_limit()
+        assert runtime.session_manager._should_skip_heartbeat() is True
+        limiter.record_success()
+        assert runtime.session_manager._should_skip_heartbeat() is False
+
+        runtime.monitor._state = MonitorState.PAUSED_RATE_LIMITED
+        assert runtime.session_manager._should_skip_heartbeat() is True
+        runtime.monitor._state = MonitorState.IDLE
+        assert runtime.session_manager._should_skip_heartbeat() is False
+
+        # 3. Overlong Host port (> 5 digits, e.g. 5000 digits) returns 403 without ValueError.
+        huge_port_host = b"127.0.0.1:" + (b"9" * 5000)
+        status_code, _ = await _send_raw_asgi_http(
+            app,
+            headers=[(b"host", huge_port_host)],
+        )
+        assert status_code == 403
+
+    # 4. --host testclient is rejected without --lan.
+    parser = build_parser()
+    with pytest.raises(ValueError, match="--lan"):
+        config_from_args(parser.parse_args(["--host", "testclient"]))
+
+    # 5. GracefulUvicornServer.handle_exit still sets should_exit even if event_bus.close raises.
+    class _BrokenBus:
+        def close(self) -> None:
+            raise RuntimeError("boom")
+
+    uv_cfg = uvicorn.Config(app=lambda *a: None, host="127.0.0.1", port=8765)
+    srv = GracefulUvicornServer(uv_cfg, _BrokenBus())  # type: ignore[arg-type]
+    srv.handle_exit(signal.SIGINT, None)
+    assert srv.should_exit is True

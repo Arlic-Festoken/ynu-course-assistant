@@ -42,7 +42,12 @@ LAN_READONLY_DETAIL: str = (
 
 
 def _parse_valid_port(port_str: str) -> int | None:
-    if not port_str or not port_str.isascii() or not port_str.isdigit():
+    if (
+        not port_str
+        or len(port_str) > 5
+        or not port_str.isascii()
+        or not port_str.isdigit()
+    ):
         return None
     port = int(port_str)
     if not (1 <= port <= 65535):

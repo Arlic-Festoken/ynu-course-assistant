@@ -20,6 +20,7 @@ from ynu_course_assistant.protocol import (
     YnuApiClient,
     YnuProtocolError,
 )
+from ynu_course_assistant.protocol.client import _sanitize_detail
 from ynu_course_assistant.protocol.endpoints import (
     XSXK_PATH_PREFIX,
     normalize_base_url,
@@ -1253,3 +1254,66 @@ async def test_mock_server_admin_hooks() -> None:
     finally:
         await admin.aclose()
         await client.aclose()
+
+
+async def test_waf_403_html_with_session_id_and_request_token_classifies_as_rate_limit() -> None:
+    waf_html = (
+        "<html><head><title>403 Forbidden</title></head>"
+        "<body><h1>Request Blocked by WAF</h1>"
+        "<p>Your session id 98a7b6c5 was denied. "
+        "Please contact support with request token tk-waf-12345 "
+        "(rule expired window; return to login portal later).</p>"
+        "</body></html>"
+    )
+    assert YnuApiClient.is_auth_expired_response(403, "", waf_html, None) is False
+    assert YnuApiClient.is_rate_limit_response(403, "", waf_html) is True
+
+    # Explicit auth-expiry phrases on 403 and login/index.do Location still classify as auth expired
+    for body in (
+        "Session expired, please sign in again",
+        "Error: token expired",
+        "Invalid token supplied",
+        "Login required to access this resource",
+        "User not logged in",
+        "当前会话失效，请重新登录",
+    ):
+        assert YnuApiClient.is_auth_expired_response(403, "", body, None) is True
+        assert YnuApiClient.is_rate_limit_response(403, "", body) is False
+
+    for location in (
+        "https://xk.ynu.edu.cn/xsxkapp/*default/index.do",
+        "/login",
+    ):
+        assert YnuApiClient.is_auth_expired_response(403, location, "", None) is True
+        assert YnuApiClient.is_rate_limit_response(403, location, "") is False
+
+    # End-to-end client raises RateLimitSignal(403) on WAF HTML page, never AuthExpiredSignal
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, text=waf_html, headers={"Content-Type": "text/html"})
+
+    client = YnuApiClient(
+        base_url="https://xk.ynu.edu.cn",
+        transport=httpx.MockTransport(handler),
+    )
+    creds = AuthContext(
+        generation=9,
+        token="tok-9",
+        cookie_weu="weu-9",
+        cookie_jsessionid="js-9",
+    )
+    try:
+        with pytest.raises(RateLimitSignal) as rl_exc:
+            await client.list_batches(creds)
+        assert rl_exc.value.status_code == 403
+    finally:
+        await client.aclose()
+
+    # _sanitize_detail still redacts raw and encoded secrets cleanly after variant deduplication
+    redacted = _sanitize_detail(
+        "err raw=abc123 enc=p%20w%21 plus=p+w%21",
+        secrets=("abc123", "p w!"),
+    )
+    assert "abc123" not in redacted
+    assert "p%20w%21" not in redacted
+    assert "p+w%21" not in redacted
+    assert redacted.count("[REDACTED]") == 3

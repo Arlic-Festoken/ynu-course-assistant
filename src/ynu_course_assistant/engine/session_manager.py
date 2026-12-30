@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict
 
 from ynu_course_assistant.config import AppConfig
 from ynu_course_assistant.engine.notifier import EventBus
+from ynu_course_assistant.engine.rate_limiter import RateLimiter
 from ynu_course_assistant.protocol import (
     AuthContext,
     AuthExpiredSignal,
@@ -145,6 +146,8 @@ class SessionManager:
         captcha_ttl_sec: float = 120.0,
         max_pending_challenges: int = 10,
         heartbeat_idle_threshold_sec: float | None = None,
+        rate_limiter: RateLimiter | None = None,
+        should_skip_heartbeat: Callable[[], bool] | None = None,
     ) -> None:
         if not math.isfinite(captcha_ttl_sec) or captcha_ttl_sec <= 0.0:
             raise ValueError(f"captcha_ttl_sec must be finite and > 0, got {captcha_ttl_sec}")
@@ -197,6 +200,10 @@ class SessionManager:
         self._last_probe_expired: bool = False
 
         self._on_expired_callbacks: list[Callable[[], Awaitable[None]]] = []
+        self._rate_limiter: RateLimiter | None = rate_limiter
+        self._heartbeat_guards: list[Callable[[], bool]] = []
+        if should_skip_heartbeat is not None:
+            self._heartbeat_guards.append(should_skip_heartbeat)
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._heartbeat_stop_event: asyncio.Event | None = None
 
@@ -874,6 +881,20 @@ class SessionManager:
             await self._invoke_on_expired_callbacks(callbacks_to_invoke)
         return confirmed_expired
 
+    def register_heartbeat_guard(self, predicate: Callable[[], bool]) -> None:
+        """Register a predicate returning True when idle heartbeat probing should be skipped."""
+        self._heartbeat_guards.append(predicate)
+
+    def _should_skip_heartbeat(self) -> bool:
+        for guard in self._heartbeat_guards:
+            try:
+                if guard():
+                    return True
+            except Exception:
+                logger.exception("Heartbeat skip guard raised an error; skipping probe safely")
+                return True
+        return False
+
     def start_heartbeat(self) -> None:
         """Start the background idle-only session keepalive task (idempotent)."""
         if self._heartbeat_task is not None and not self._heartbeat_task.done():
@@ -923,13 +944,14 @@ class SessionManager:
                 return
             except TimeoutError:
                 pass
-            await self._heartbeat_tick()
+            await self._heartbeat_tick(stop_event)
 
-    async def _heartbeat_tick(self) -> None:
+    async def _heartbeat_tick(self, stop_event: asyncio.Event | None = None) -> None:
         if (
             self._state != SessionState.ACTIVE
             or self._creds is None
             or self._expiry_probe_lock.locked()
+            or self._should_skip_heartbeat()
         ):
             return
         if self._last_activity_monotonic is not None:
@@ -937,13 +959,41 @@ class SessionManager:
             if idle_sec < self._heartbeat_idle_threshold_sec:
                 return
 
+        cancel_event = stop_event if stop_event is not None else self._heartbeat_stop_event
+        if self._rate_limiter is not None:
+            try:
+                await self._rate_limiter.acquire("monitor", cancel_event=cancel_event)
+            except asyncio.CancelledError:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                raise
+            if (
+                self._state != SessionState.ACTIVE
+                or self._creds is None
+                or self._expiry_probe_lock.locked()
+                or self._should_skip_heartbeat()
+            ):
+                return
+            if self._last_activity_monotonic is not None:
+                idle_sec = self._clock() - self._last_activity_monotonic
+                if idle_sec < self._heartbeat_idle_threshold_sec:
+                    return
+
         creds = self._creds
         generation = creds.generation
         try:
             batches = await self._client.list_batches(creds)
         except AuthExpiredSignal:
             await self.handle_possible_expiry(generation)
-        except (RateLimitSignal, UpstreamHttpError, YnuProtocolError) as exc:
+        except RateLimitSignal as exc:
+            if self._rate_limiter is not None:
+                self._rate_limiter.record_rate_limit()
+            logger.warning(
+                "Idle heartbeat probe hit transient error (gen=%d): %s",
+                generation,
+                type(exc).__name__,
+            )
+        except (UpstreamHttpError, YnuProtocolError) as exc:
             logger.warning(
                 "Idle heartbeat probe hit transient error (gen=%d): %s",
                 generation,
@@ -952,6 +1002,8 @@ class SessionManager:
         except Exception:
             logger.exception("Unexpected error during idle heartbeat probe")
         else:
+            if self._rate_limiter is not None:
+                self._rate_limiter.record_success()
             async with self._state_lock:
                 if self._state == SessionState.ACTIVE and self._generation == generation:
                     self._available_batches = list(batches)

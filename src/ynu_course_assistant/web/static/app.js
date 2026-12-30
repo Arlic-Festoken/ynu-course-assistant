@@ -880,6 +880,7 @@ async function handleReloginSubmit(event) {
   submitBtn.textContent = "正在重新登录…";
   showInlineNotice("relogin-error", "");
 
+  const priorStudent = state.session ? String(state.session.student_code || "").trim() : "";
   const wasPausedExpired =
     state.monitor && state.monitor.state === "PAUSED_AUTH_EXPIRED";
 
@@ -894,6 +895,7 @@ async function handleReloginSubmit(event) {
       },
       handle401: false,
     });
+    const sameAccount = !priorStudent || priorStudent === String(snap.student_code || "").trim();
     state.session = snap;
     state.reloginChallengeId = "";
     $("relogin-password").value = "";
@@ -902,7 +904,7 @@ async function handleReloginSubmit(event) {
     $("auth-expired-banner").hidden = true;
     renderSessionBar();
 
-    if (wasPausedExpired) {
+    if (wasPausedExpired && sameAccount) {
       try {
         const mon = await apiFetch("/api/monitor/resume", { method: "POST" });
         state.monitor = mon;
@@ -911,18 +913,25 @@ async function handleReloginSubmit(event) {
       } catch (resumeErr) {
         showToast(`重新登录成功（监控未自动恢复：${resumeErr.message}）`, "warn");
       }
+    } else if (!sameAccount) {
+      clearWorkbenchSessionData();
+      showToast("已切换账号登录，监控已自动暂停，请核对待抢清单。", "warn");
     } else {
       showToast("重新登录成功，会话已恢复在线。", "success");
     }
 
-    await Promise.allSettled([loadWatchList(), loadLogs()]);
+    await Promise.allSettled([
+      ...(sameAccount ? [] : [loadMonitorStatus()]),
+      loadWatchList(),
+      loadLogs(),
+    ]);
   } catch (err) {
     showInlineNotice("relogin-error", err.message || "重新登录失败，请检查密码与验证码");
     state.reloginChallengeId = "";
     await fetchCaptcha("relogin");
     $("relogin-captcha").focus();
   } finally {
-    submitBtn.disabled = false;
+    submitBtn.disabled = isReadOnlyRemote();
     submitBtn.textContent = "重新登录并恢复监控";
   }
 }
@@ -1645,6 +1654,29 @@ function renderSearchTable() {
       actionsWrap.appendChild(
         createEl("span", { className: "pill pill-amber", text: "已在待抢" }),
       );
+    } else if (
+      existingWatch &&
+      (existingWatch.status === "BLOCKED" ||
+        existingWatch.status === "RETIRED_BY_CONFLICT" ||
+        existingWatch.status === "STALE_BATCH")
+    ) {
+      const statusMeta = WATCH_STATUS_META[existingWatch.status] || {
+        label: existingWatch.status,
+        pillClass: "pill-slate",
+      };
+      actionsWrap.append(
+        createEl("span", {
+          className: `pill ${statusMeta.pillClass}`,
+          text: statusMeta.label,
+        }),
+        createEl("button", {
+          type: "button",
+          className: "btn btn-secondary btn-xs",
+          text: "恢复监控",
+          disabled: ro,
+          onClick: () => handleWatchRetry(existingWatch),
+        }),
+      );
     } else {
       actionsWrap.appendChild(
         createEl("button", {
@@ -1997,7 +2029,6 @@ async function loadSelectedAndTimetable({ silent = false, force = false } = {}) 
     if (seq !== state.selectedSeq) return;
     state.selectedCourses = selectedData.items || [];
     state.totalCredits = Number(selectedData.total_credits || 0);
-    state.selectedLoaded = true;
     renderSelectedTable();
 
     const ttData = await apiFetch("/api/courses/timetable");
@@ -2006,6 +2037,8 @@ async function loadSelectedAndTimetable({ silent = false, force = false } = {}) 
       arranged: ttData.arranged || [],
       unarranged: ttData.unarranged || [],
     };
+    state.selectedLoaded = true;
+    renderSelectedTable();
     renderTimetable();
   } catch (err) {
     if (seq === state.selectedSeq && !silent) {

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import platform
 import socket
 import threading
@@ -178,6 +179,8 @@ def _is_loopback_bind_host(host: str) -> bool:
     cleaned = host.strip().lower()
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1]
+    if cleaned == "testclient":
+        return False
     return is_loopback_ip(cleaned)
 
 
@@ -189,8 +192,9 @@ class GracefulUvicornServer(uvicorn.Server):
         self._event_bus = event_bus
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
-        self._event_bus.close()
         super().handle_exit(sig, frame)
+        with contextlib.suppress(Exception):
+            self._event_bus.close()
 
 
 def config_from_args(args: argparse.Namespace) -> AppConfig:
