@@ -25,9 +25,9 @@ from ynu_course_assistant.engine import (
 )
 from ynu_course_assistant.engine.session_manager import _detect_image_mime
 from ynu_course_assistant.mock_server import MockYnuState, create_mock_ynu_app
-from ynu_course_assistant.protocol import YnuApiClient
+from ynu_course_assistant.protocol import AuthExpiredSignal, YnuApiClient, YnuProtocolError
 from ynu_course_assistant.storage.db import StateDB, WatchStatus
-from ynu_course_assistant.storage.session_store import SessionStore
+from ynu_course_assistant.storage.session_store import SessionStore, StoredSession
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 MOCK_BASE_URL = "http://mock.ynu.local"
@@ -576,3 +576,359 @@ async def test_event_bus_bounded_queue_drops_oldest_and_closes_cleanly() -> None
     extra_payload: dict[str, Any] = {"ok": True}
     late_ev = bus.publish_event("ignored", extra_payload)
     assert late_ev.type == "ignored"
+
+
+async def test_on_expired_callback_runs_outside_probe_lock_without_deadlock(
+    app_config: AppConfig,
+    state_db: StateDB,
+    session_store: SessionStore,
+) -> None:
+    bus = EventBus()
+    client, mock_state = _make_mock_client()
+    manager = SessionManager(app_config, client, session_store, state_db, bus)
+    try:
+        snap = await _login_via_manager(manager)
+        gen = snap.generation
+        mock_state.expire_current_session()
+
+        callback_started = asyncio.Event()
+        worker_done = asyncio.Event()
+        probe_lock_was_free = False
+        worker_result: bool | None = None
+
+        async def on_expired_pause_monitor() -> None:
+            nonlocal probe_lock_was_free
+            probe_lock_was_free = not manager._expiry_probe_lock.locked()
+            callback_started.set()
+            # Simulates CourseMonitor.pause() waiting on an in-flight monitor worker task
+            await asyncio.wait_for(worker_done.wait(), timeout=1.0)
+
+        manager.register_on_expired(on_expired_pause_monitor)
+
+        async def monitor_worker() -> None:
+            nonlocal worker_result
+            await callback_started.wait()
+            # Worker concurrently reports expiry and acquires probe lock if needed
+            worker_result = await manager.handle_possible_expiry(gen)
+            async with manager._expiry_probe_lock:
+                pass
+            worker_done.set()
+
+        worker_task = asyncio.create_task(monitor_worker())
+        probe_result = await asyncio.wait_for(
+            manager.handle_possible_expiry(gen),
+            timeout=1.5,
+        )
+        await asyncio.wait_for(worker_task, timeout=1.5)
+
+        assert probe_lock_was_free is True
+        assert probe_result is True
+        assert worker_result is True
+        assert manager.snapshot().state == SessionState.EXPIRED
+    finally:
+        bus.close()
+        await client.aclose()
+
+
+async def test_late_handle_possible_expiry_for_already_expired_generation_returns_true(
+    app_config: AppConfig,
+    state_db: StateDB,
+    session_store: SessionStore,
+) -> None:
+    bus = EventBus()
+    client, mock_state = _make_mock_client()
+    manager = SessionManager(app_config, client, session_store, state_db, bus)
+    try:
+        # Before any login (gen 0, LOGGED_OUT), returns False
+        assert await manager.handle_possible_expiry(0) is False
+
+        callback_count = 0
+
+        async def on_expired() -> None:
+            nonlocal callback_count
+            callback_count += 1
+
+        manager.register_on_expired(on_expired)
+
+        snap = await _login_via_manager(manager)
+        gen = snap.generation
+        mock_state.expire_current_session()
+
+        assert await manager.handle_possible_expiry(gen) is True
+        assert callback_count == 1
+        probes_after_first = _batch_probe_count(mock_state)
+
+        # Sequential late-arriving request from the same expired generation returns True
+        # immediately without re-probing upstream or re-invoking on_expired callbacks.
+        assert await manager.handle_possible_expiry(gen) is True
+        assert _batch_probe_count(mock_state) == probes_after_first
+        assert callback_count == 1
+
+        # Different generation still fenced -> False
+        assert await manager.handle_possible_expiry(gen + 1) is False
+        assert await manager.handle_possible_expiry(0) is False
+    finally:
+        bus.close()
+        await client.aclose()
+
+
+async def test_restore_from_disk_handles_mismatch_empty_student_and_closed_batch(
+    app_config: AppConfig,
+    state_db: StateDB,
+    session_store: SessionStore,
+) -> None:
+    client, mock_state = _make_mock_client()
+    bus1 = EventBus()
+    bus2 = EventBus()
+    bus3 = EventBus()
+    bus4 = EventBus()
+    try:
+        # 1. base_url mismatch -> EXPIRED, preserves session.json, zero upstream probes
+        session_store.save(
+            StoredSession(
+                student_code="2023100001",
+                token="tok-other-origin",
+                cookies={"_WEU": "w1", "JSESSIONID": "j1"},
+                batch_code="2026-2027-1-ROUND2",
+                batch_name="第二轮",
+                base_url="https://xk.other.example.edu.cn",
+            )
+        )
+        probes_before = _batch_probe_count(mock_state)
+        m_mismatch = SessionManager(app_config, client, session_store, state_db, bus1)
+        snap_mismatch = await m_mismatch.restore_from_disk()
+        assert snap_mismatch.state == SessionState.EXPIRED
+        assert snap_mismatch.student_code == "2023100001"
+        assert session_store.path.exists()
+        assert _batch_probe_count(mock_state) == probes_before
+        assert await m_mismatch.handle_possible_expiry(0) is False
+
+        # 2. Empty / whitespace student_code -> EXPIRED & clears session.json without probing
+        session_store.save(
+            StoredSession(
+                student_code="   ",
+                token="tok-incomplete",
+                cookies={"_WEU": "w1"},
+                base_url=MOCK_BASE_URL,
+            )
+        )
+        m_empty = SessionManager(app_config, client, session_store, state_db, bus2)
+        snap_empty = await m_empty.restore_from_disk()
+        assert snap_empty.state == SessionState.EXPIRED
+        assert not session_store.path.exists()
+        assert _batch_probe_count(mock_state) == probes_before
+
+        # 3. Closed stored batch switches to newly opened round & marks stale watch items
+        m_login = SessionManager(app_config, client, session_store, state_db, bus3)
+        snap_login = await _login_via_manager(m_login)
+        assert snap_login.batch_code == "2026-2027-1-ROUND2"
+
+        old_watch = state_db.upsert_watch_item(
+            batch_code="2026-2027-1-ROUND2",
+            teaching_class_id="TC_TJKC_001",
+            course_name="数据结构与算法",
+            course_type_code="TJKC",
+        )
+        assert old_watch.status == WatchStatus.WATCHING
+
+        # Upstream closes ROUND2 and opens ROUND3 while app is down
+        mock_state.switch_active_batch("2026-2027-1-ROUND3", "2026秋季第三轮补选")
+
+        m_restored = SessionManager(app_config, client, session_store, state_db, bus4)
+        snap_restored = await m_restored.restore_from_disk()
+        assert snap_restored.state == SessionState.ACTIVE
+        assert snap_restored.batch_code == "2026-2027-1-ROUND3"
+        assert snap_restored.batch_name == "2026秋季第三轮补选"
+        assert snap_restored.stale_batch_count == 1
+        assert ("2026-2027-1-ROUND3", "2023100001") in mock_state.confirmed_batches
+
+        refreshed_watch = state_db.get_watch_item(old_watch.id)
+        assert refreshed_watch is not None
+        assert refreshed_watch.status == WatchStatus.STALE_BATCH
+
+        persisted = session_store.load()
+        assert persisted is not None
+        assert persisted.batch_code == "2026-2027-1-ROUND3"
+    finally:
+        for b in (bus1, bus2, bus3, bus4):
+            b.close()
+        await client.aclose()
+
+
+async def test_failed_login_consumes_challenge_and_leaks_zero_password(
+    app_config: AppConfig,
+    state_db: StateDB,
+    session_store: SessionStore,
+) -> None:
+    bus = EventBus()
+    client, _ = _make_mock_client()
+    manager = SessionManager(app_config, client, session_store, state_db, bus)
+    try:
+        challenge_id, _ = await manager.start_captcha()
+        secret_pwd = "LeakCheck#Pwd!77"
+
+        with pytest.raises(YnuProtocolError) as exc_info:
+            await manager.submit_login(
+                challenge_id=challenge_id,
+                student_code="2023100001",
+                password=secret_pwd,
+                verify_code="9999",
+            )
+        assert secret_pwd not in str(exc_info.value)
+        assert manager.snapshot().state == SessionState.LOGGED_OUT
+        assert not session_store.path.exists()
+
+        # Challenge was consumed atomically on first attempt (single-use)
+        with pytest.raises(ChallengeInvalidError):
+            await manager.submit_login(
+                challenge_id=challenge_id,
+                student_code="2023100001",
+                password=secret_pwd,
+                verify_code="1234",
+            )
+
+        for entry in state_db.list_logs(limit=20):
+            assert secret_pwd not in f"{entry.message} {entry.details_json}"
+    finally:
+        bus.close()
+        await client.aclose()
+
+
+async def test_stale_401_after_logout_leaves_logged_out(
+    app_config: AppConfig,
+    state_db: StateDB,
+    session_store: SessionStore,
+) -> None:
+    bus = EventBus()
+    client, mock_state = _make_mock_client()
+    manager = SessionManager(app_config, client, session_store, state_db, bus)
+    try:
+        snap = await _login_via_manager(manager)
+        old_gen = snap.generation
+        logout_snap = await manager.logout()
+        assert logout_snap.state == SessionState.LOGGED_OUT
+        assert logout_snap.generation == old_gen + 1
+
+        probes_before = _batch_probe_count(mock_state)
+        assert await manager.handle_possible_expiry(old_gen) is False
+        assert await manager.handle_possible_expiry(logout_snap.generation) is False
+        assert _batch_probe_count(mock_state) == probes_before
+        assert manager.snapshot().state == SessionState.LOGGED_OUT
+    finally:
+        bus.close()
+        await client.aclose()
+
+
+async def test_select_batch_routes_auth_expiry_through_handle_possible_expiry(
+    app_config: AppConfig,
+    state_db: StateDB,
+    session_store: SessionStore,
+) -> None:
+    bus = EventBus()
+    client, mock_state = _make_mock_client()
+    manager = SessionManager(app_config, client, session_store, state_db, bus)
+    try:
+        await _login_via_manager(manager)
+        expired_calls = 0
+
+        async def on_expired() -> None:
+            nonlocal expired_calls
+            expired_calls += 1
+
+        manager.register_on_expired(on_expired)
+        sub = bus.subscribe()
+
+        mock_state.expire_current_session()
+        with pytest.raises(AuthExpiredSignal):
+            await manager.select_batch("2026-2027-1-ROUND1")
+
+        assert manager.snapshot().state == SessionState.EXPIRED
+        assert not session_store.path.exists()
+        assert expired_calls == 1
+
+        events = [
+            await asyncio.wait_for(anext(sub), timeout=1.0),
+            await asyncio.wait_for(anext(sub), timeout=1.0),
+        ]
+        assert {ev.type for ev in events} == {"auth_expired", "session_updated"}
+        await sub.aclose()
+    finally:
+        bus.close()
+        await client.aclose()
+
+
+async def test_heartbeat_derives_idle_threshold_and_sleeps_remaining_delta(
+    tmp_data_dir: Path,
+    state_db: StateDB,
+    session_store: SessionStore,
+) -> None:
+    bus = EventBus()
+    client, _ = _make_mock_client()
+    try:
+        now = [500.0]
+
+        cfg_60 = AppConfig(data_dir=tmp_data_dir, mock=True, heartbeat_interval_sec=60.0)
+        m_60 = SessionManager(cfg_60, client, session_store, state_db, bus, clock=lambda: now[0])
+        assert m_60.heartbeat_idle_threshold_sec == pytest.approx(55.0)
+
+        cfg_30 = AppConfig(data_dir=tmp_data_dir, mock=True, heartbeat_interval_sec=30.0)
+        m_30 = SessionManager(cfg_30, client, session_store, state_db, bus, clock=lambda: now[0])
+        assert m_30.heartbeat_idle_threshold_sec == pytest.approx(25.0)
+
+        cfg_5 = AppConfig(data_dir=tmp_data_dir, mock=True, heartbeat_interval_sec=5.0)
+        m_5 = SessionManager(cfg_5, client, session_store, state_db, bus, clock=lambda: now[0])
+        assert m_5.heartbeat_idle_threshold_sec == pytest.approx(4.5)
+
+        # Verify remaining-delta sleep when partially idle instead of sleeping a full interval
+        await _login_via_manager(m_30)
+        now[0] = 515.0  # 15s idle out of 25s threshold -> 10s remaining (< 30s interval)
+        assert m_30._next_heartbeat_sleep_sec() == pytest.approx(10.0)
+
+        now[0] = 524.0  # 24s idle -> 1s remaining
+        assert m_30._next_heartbeat_sleep_sec() == pytest.approx(1.0)
+    finally:
+        bus.close()
+        await client.aclose()
+
+
+async def test_event_bus_multi_subscriber_fanout_and_cancelled_reader_unsubscribe() -> None:
+    bus = EventBus(max_queue_size=5)
+    try:
+        fast_sub = bus.subscribe()
+        slow_sub = bus.subscribe()
+        cancelled_sub = bus.subscribe()
+        assert bus.subscriber_count == 3
+
+        # Start a reader waiting on cancelled_sub, then cancel it externally
+        async def _waiting_reader() -> None:
+            async for _ in cancelled_sub:
+                pass
+
+        reader_task = asyncio.create_task(_waiting_reader())
+        await asyncio.sleep(0.02)
+        reader_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reader_task
+        assert bus.subscriber_count == 2
+
+        # Fan out 8 events while consuming fast_sub immediately and delaying slow_sub
+        fast_received: list[int] = []
+        for i in range(8):
+            bus.publish_event("multi", {"i": i})
+            ev = await asyncio.wait_for(anext(fast_sub), timeout=1.0)
+            fast_received.append(int(ev.payload["i"]))
+
+        assert fast_received == list(range(8))
+
+        # Slow subscriber only retained newest 5 events without blocking fast subscriber
+        slow_received: list[int] = []
+        for _ in range(5):
+            ev = await asyncio.wait_for(anext(slow_sub), timeout=1.0)
+            slow_received.append(int(ev.payload["i"]))
+        assert slow_received == [3, 4, 5, 6, 7]
+
+        await fast_sub.aclose()
+        await slow_sub.aclose()
+        assert bus.subscriber_count == 0
+    finally:
+        bus.close()

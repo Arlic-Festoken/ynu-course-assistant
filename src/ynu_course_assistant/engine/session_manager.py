@@ -9,7 +9,7 @@ import secrets
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -26,6 +26,7 @@ from ynu_course_assistant.protocol import (
     UpstreamHttpError,
     YnuApiClient,
     YnuProtocolError,
+    normalize_base_url,
 )
 from ynu_course_assistant.storage.db import StateDB, WatchStatus
 from ynu_course_assistant.storage.session_store import SessionStore, StoredSession
@@ -60,11 +61,12 @@ def _resolve_active_batch(
     allow_unlisted_preferred: bool,
 ) -> tuple[str, str]:
     """Select the active batch from preferred metadata and upstream batch list."""
+    has_open_batch = any(b.is_open for b in available_batches)
     if preferred_code:
         matched = next((b for b in available_batches if b.code == preferred_code), None)
-        if matched is not None:
+        if matched is not None and (matched.is_open or not has_open_batch):
             return (matched.code, matched.name or preferred_name)
-        if allow_unlisted_preferred:
+        if matched is None and allow_unlisted_preferred:
             return (preferred_code, preferred_name)
 
     open_batch = next((b for b in available_batches if b.is_open), None)
@@ -118,8 +120,14 @@ class SessionSnapshot(BaseModel):
 @dataclass(frozen=True)
 class _PendingChallenge:
     vtoken: str
-    cookies: dict[str, str]
+    cookies: dict[str, str] = field(repr=False)
     expires_at: float
+
+
+def _derive_default_idle_threshold(heartbeat_interval_sec: float) -> float:
+    if heartbeat_interval_sec >= 10.0:
+        return max(0.0, heartbeat_interval_sec - 5.0)
+    return heartbeat_interval_sec * 0.9
 
 
 class SessionManager:
@@ -136,7 +144,7 @@ class SessionManager:
         clock: Callable[[], float] = time.monotonic,
         captcha_ttl_sec: float = 120.0,
         max_pending_challenges: int = 10,
-        heartbeat_idle_threshold_sec: float = 55.0,
+        heartbeat_idle_threshold_sec: float | None = None,
     ) -> None:
         if not math.isfinite(captcha_ttl_sec) or captcha_ttl_sec <= 0.0:
             raise ValueError(f"captcha_ttl_sec must be finite and > 0, got {captcha_ttl_sec}")
@@ -144,11 +152,20 @@ class SessionManager:
             raise ValueError(
                 f"max_pending_challenges must be >= 1, got {max_pending_challenges}"
             )
-        if not math.isfinite(heartbeat_idle_threshold_sec) or heartbeat_idle_threshold_sec < 0.0:
-            raise ValueError(
-                "heartbeat_idle_threshold_sec must be finite and >= 0, "
-                f"got {heartbeat_idle_threshold_sec}"
+        if heartbeat_idle_threshold_sec is None:
+            resolved_idle_threshold = _derive_default_idle_threshold(
+                config.heartbeat_interval_sec
             )
+        else:
+            if (
+                not math.isfinite(heartbeat_idle_threshold_sec)
+                or heartbeat_idle_threshold_sec < 0.0
+            ):
+                raise ValueError(
+                    "heartbeat_idle_threshold_sec must be finite and >= 0, "
+                    f"got {heartbeat_idle_threshold_sec}"
+                )
+            resolved_idle_threshold = heartbeat_idle_threshold_sec
 
         self._config = config
         self._client = client
@@ -158,7 +175,7 @@ class SessionManager:
         self._clock = clock
         self._captcha_ttl_sec = captcha_ttl_sec
         self._max_pending_challenges = max_pending_challenges
-        self._heartbeat_idle_threshold_sec = heartbeat_idle_threshold_sec
+        self._heartbeat_idle_threshold_sec = resolved_idle_threshold
 
         self._state: SessionState = SessionState.LOGGED_OUT
         self._generation: int = 0
@@ -182,6 +199,10 @@ class SessionManager:
         self._on_expired_callbacks: list[Callable[[], Awaitable[None]]] = []
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._heartbeat_stop_event: asyncio.Event | None = None
+
+    @property
+    def heartbeat_idle_threshold_sec(self) -> float:
+        return self._heartbeat_idle_threshold_sec
 
     def _count_stale_batch_items(self) -> int:
         return sum(
@@ -269,6 +290,63 @@ class SessionManager:
         self._emit_session_updated(snap)
         return snap
 
+    def _activate_session(
+        self,
+        *,
+        generation: int,
+        creds: AuthContext,
+        student_code: str,
+        campus: str,
+        campus_name: str,
+        batch_code: str,
+        batch_name: str,
+        available_batches: list[BatchInfo],
+        event_type: str,
+        audit_message: str,
+        saved_at: str | None = None,
+        student_name: str = "",
+    ) -> SessionSnapshot:
+        """Commit an authenticated session under _state_lock, persist, log, and notify."""
+        self._generation = generation
+        self._state = SessionState.ACTIVE
+        self._creds = creds
+        self._student_code = student_code
+        self._campus = campus
+        self._campus_name = campus_name
+        self._batch_code = batch_code
+        self._batch_name = batch_name
+        self._available_batches = list(available_batches)
+        self.mark_activity()
+
+        if self._campus:
+            self._db.set_pref(_PREF_LAST_CAMPUS, self._campus)
+        if self._campus_name:
+            self._db.set_pref(_PREF_LAST_CAMPUS_NAME, self._campus_name)
+
+        stale_marked = (
+            self._db.mark_batch_mismatch(self._batch_code) if self._batch_code else 0
+        )
+        self._persist_current_session(
+            saved_at=saved_at,
+            student_name=student_name,
+        )
+
+        self._db.append_log(
+            level="INFO",
+            event_type=event_type,
+            message=audit_message,
+            details={
+                "student_code": self._student_code,
+                "generation": self._generation,
+                "campus": self._campus,
+                "batch_code": self._batch_code,
+                "stale_marked": stale_marked,
+            },
+        )
+        snap = self.snapshot()
+        self._emit_session_updated(snap)
+        return snap
+
     async def restore_from_disk(self) -> SessionSnapshot:
         """Load persisted session.json on startup and verify it against upstream."""
         async with self._state_lock:
@@ -282,10 +360,21 @@ class SessionManager:
             saved_campus = self._db.get_pref(_PREF_LAST_CAMPUS) or ""
             saved_campus_name = self._db.get_pref(_PREF_LAST_CAMPUS_NAME) or ""
 
-            if (
+            cleaned_student = stored.student_code.strip()
+            if not stored.token or not cleaned_student:
+                return self._set_expired_from_stored(
+                    stored,
+                    campus=saved_campus,
+                    campus_name=saved_campus_name,
+                    clear_store=True,
+                    event_type="session_restore_expired",
+                    message="Stored session missing token or student_code; cleared",
+                    reason="incomplete_stored_session",
+                )
+
+            if stored.base_url.strip() and normalize_base_url(
                 stored.base_url
-                and stored.base_url.rstrip("/") != self._client.base_url.rstrip("/")
-            ):
+            ) != normalize_base_url(self._client.base_url):
                 logger.warning(
                     "Stored session base_url does not match active client base_url; "
                     "marking session expired without probing"
@@ -298,17 +387,6 @@ class SessionManager:
                     event_type="session_restore_mismatch",
                     message="Stored session base_url mismatch; re-login required",
                     reason="base_url_mismatch",
-                )
-
-            if not stored.token:
-                return self._set_expired_from_stored(
-                    stored,
-                    campus=saved_campus,
-                    campus_name=saved_campus_name,
-                    clear_store=True,
-                    event_type="session_restore_expired",
-                    message="Stored session missing token; cleared",
-                    reason="missing_token",
                 )
 
             candidate_gen = self._generation + 1
@@ -351,37 +429,39 @@ class SessionManager:
             profile_batch_code = ""
             profile_batch_name = ""
 
-            if stored.student_code:
-                try:
-                    profile = await self._client.get_student_profile(creds, stored.student_code)
-                except AuthExpiredSignal as exc:
-                    return self._set_expired_from_stored(
-                        stored,
-                        campus=saved_campus,
-                        campus_name=saved_campus_name,
-                        clear_store=True,
-                        event_type="session_restore_expired",
-                        message="Persisted session expired while loading profile",
-                        reason=exc.detail,
-                    )
-                except (RateLimitSignal, UpstreamHttpError, YnuProtocolError) as exc:
-                    logger.warning(
-                        "Startup profile lookup failed transiently; using cached defaults: %s",
-                        type(exc).__name__,
-                    )
-                else:
-                    campus = profile.campus
-                    campus_name = profile.campus_name
-                    profile_batch_code = profile.batch_code
-                    profile_batch_name = profile.batch_name
+            try:
+                profile = await self._client.get_student_profile(creds, cleaned_student)
+            except AuthExpiredSignal as exc:
+                return self._set_expired_from_stored(
+                    stored,
+                    campus=saved_campus,
+                    campus_name=saved_campus_name,
+                    clear_store=True,
+                    event_type="session_restore_expired",
+                    message="Persisted session expired while loading profile",
+                    reason=exc.detail,
+                )
+            except (RateLimitSignal, UpstreamHttpError, YnuProtocolError) as exc:
+                logger.warning(
+                    "Startup profile lookup failed transiently; using cached defaults: %s",
+                    type(exc).__name__,
+                )
+            else:
+                campus = profile.campus
+                campus_name = profile.campus_name
+                profile_batch_code = profile.batch_code
+                profile_batch_name = profile.batch_name
 
+            has_open_batch = any(b.is_open for b in batches)
             batch_code, batch_name = "", ""
             if stored.batch_code:
                 matched_stored = next(
                     (b for b in batches if b.code == stored.batch_code),
                     None,
                 )
-                if matched_stored is not None:
+                if matched_stored is not None and (
+                    matched_stored.is_open or not has_open_batch
+                ):
                     batch_code = matched_stored.code
                     batch_name = matched_stored.name or (stored.batch_name or "")
             if not batch_code:
@@ -395,11 +475,11 @@ class SessionManager:
                 batch_code = stored.batch_code
                 batch_name = stored.batch_name or ""
 
-            if batch_code and stored.student_code:
+            if batch_code:
                 try:
                     confirmed = await self._client.confirm_batch(
                         creds,
-                        stored.student_code,
+                        cleaned_student,
                         batch_code,
                     )
                     if not confirmed:
@@ -423,45 +503,20 @@ class SessionManager:
                         type(exc).__name__,
                     )
 
-            self._generation = candidate_gen
-            self._state = SessionState.ACTIVE
-            self._creds = creds
-            self._student_code = stored.student_code
-            self._campus = campus
-            self._campus_name = campus_name
-            self._batch_code = batch_code
-            self._batch_name = batch_name
-            self._available_batches = list(batches)
-            self.mark_activity()
-
-            if self._campus:
-                self._db.set_pref(_PREF_LAST_CAMPUS, self._campus)
-            if self._campus_name:
-                self._db.set_pref(_PREF_LAST_CAMPUS_NAME, self._campus_name)
-
-            stale_marked = (
-                self._db.mark_batch_mismatch(self._batch_code) if self._batch_code else 0
-            )
-            self._persist_current_session(
+            return self._activate_session(
+                generation=candidate_gen,
+                creds=creds,
+                student_code=cleaned_student,
+                campus=campus,
+                campus_name=campus_name,
+                batch_code=batch_code,
+                batch_name=batch_name,
+                available_batches=batches,
+                event_type="session_restored",
+                audit_message="Restored authenticated session from disk",
                 saved_at=stored.saved_at,
                 student_name=stored.student_name,
             )
-
-            self._db.append_log(
-                level="INFO",
-                event_type="session_restored",
-                message="Restored authenticated session from disk",
-                details={
-                    "student_code": self._student_code,
-                    "generation": self._generation,
-                    "campus": self._campus,
-                    "batch_code": self._batch_code,
-                    "stale_marked": stale_marked,
-                },
-            )
-            snap = self.snapshot()
-            self._emit_session_updated(snap)
-            return snap
 
     async def start_captcha(self) -> tuple[str, str]:
         """Fetch a manual-entry CAPTCHA image and register a bounded short-lived challenge."""
@@ -504,13 +559,16 @@ class SessionManager:
         cleaned_verify = verify_code.strip()
 
         # Pass password directly to the upstream login call and never retain or log it.
-        login_success = await self._client.submit_login(
-            vtoken=challenge.vtoken,
-            cookies=challenge.cookies,
-            student_code=cleaned_student,
-            password=password,
-            verify_code=cleaned_verify,
-        )
+        try:
+            login_success = await self._client.submit_login(
+                vtoken=challenge.vtoken,
+                cookies=challenge.cookies,
+                student_code=cleaned_student,
+                password=password,
+                verify_code=cleaned_verify,
+            )
+        finally:
+            password = ""
 
         async with self._state_lock:
             candidate_gen = self._generation + 1
@@ -538,46 +596,23 @@ class SessionManager:
                         batch_code,
                     )
 
-            self._generation = candidate_gen
-            self._state = SessionState.ACTIVE
-            self._creds = creds
-            self._student_code = cleaned_student
-            self._campus = profile.campus
-            self._campus_name = profile.campus_name
-            self._batch_code = batch_code
-            self._batch_name = batch_name
-            self._available_batches = list(batches)
-            self.mark_activity()
-
-            if self._campus:
-                self._db.set_pref(_PREF_LAST_CAMPUS, self._campus)
-            if self._campus_name:
-                self._db.set_pref(_PREF_LAST_CAMPUS_NAME, self._campus_name)
-
-            stale_marked = (
-                self._db.mark_batch_mismatch(self._batch_code) if self._batch_code else 0
-            )
-            self._persist_current_session()
-
-            self._db.append_log(
-                level="INFO",
+            return self._activate_session(
+                generation=candidate_gen,
+                creds=creds,
+                student_code=cleaned_student,
+                campus=profile.campus,
+                campus_name=profile.campus_name,
+                batch_code=batch_code,
+                batch_name=batch_name,
+                available_batches=batches,
                 event_type="session_login",
-                message="Logged in via manual CAPTCHA",
-                details={
-                    "student_code": self._student_code,
-                    "generation": self._generation,
-                    "campus": self._campus,
-                    "batch_code": self._batch_code,
-                    "stale_marked": stale_marked,
-                },
+                audit_message="Logged in via manual CAPTCHA",
             )
-            snap = self.snapshot()
-            self._emit_session_updated(snap)
-            return snap
 
     async def select_batch(self, batch_code: str) -> SessionSnapshot:
         """Confirm and switch the active selection batch for an ACTIVE session."""
         cleaned_code = batch_code.strip()
+
         async with self._state_lock:
             if self._state != SessionState.ACTIVE or self._creds is None:
                 raise SessionNotActiveError("Cannot select batch without an active session")
@@ -585,22 +620,50 @@ class SessionManager:
                 raise BatchNotFoundError("Batch code must be non-empty")
 
             creds = self._creds
-            target = next((b for b in self._available_batches if b.code == cleaned_code), None)
+            student_code = self._student_code
+            cached_batches = list(self._available_batches)
+
+        refreshed_batches: list[BatchInfo] | None = None
+        target = next((b for b in cached_batches if b.code == cleaned_code), None)
+
+        try:
             if target is None:
-                refreshed = await self._client.list_batches(creds)
-                self._available_batches = list(refreshed)
-                self.mark_activity()
+                refreshed_batches = list(await self._client.list_batches(creds))
                 target = next(
-                    (b for b in self._available_batches if b.code == cleaned_code),
+                    (b for b in refreshed_batches if b.code == cleaned_code),
                     None,
                 )
             if target is None:
+                if refreshed_batches is not None:
+                    async with self._state_lock:
+                        if (
+                            self._state == SessionState.ACTIVE
+                            and self._generation == creds.generation
+                        ):
+                            self._available_batches = list(refreshed_batches)
+                            self.mark_activity()
                 raise BatchNotFoundError(f"Unknown batch code: {cleaned_code}")
 
-            confirmed = await self._client.confirm_batch(creds, self._student_code, target.code)
-            if not confirmed:
-                raise YnuProtocolError(f"Upstream rejected batch confirmation for {target.code}")
+            confirmed = await self._client.confirm_batch(creds, student_code, target.code)
+        except AuthExpiredSignal:
+            await self.handle_possible_expiry(creds.generation)
+            raise
 
+        if not confirmed:
+            raise YnuProtocolError(f"Upstream rejected batch confirmation for {target.code}")
+
+        async with self._state_lock:
+            if (
+                self._state != SessionState.ACTIVE
+                or self._creds is None
+                or self._generation != creds.generation
+            ):
+                raise SessionNotActiveError(
+                    "Session changed or expired while switching selection batch"
+                )
+
+            if refreshed_batches is not None:
+                self._available_batches = list(refreshed_batches)
             self._batch_code = target.code
             self._batch_name = target.name
             self.mark_activity()
@@ -694,12 +757,25 @@ class SessionManager:
             except Exception:
                 logger.exception("Unhandled error in SessionManager on_expired callback")
 
+    def _check_expiry_precondition(self, request_generation: int) -> bool | None:
+        """Return an immediate bool result, or None if an ACTIVE probe may proceed."""
+        if request_generation != self._generation:
+            return False
+        if self._state == SessionState.EXPIRED:
+            return request_generation > 0
+        if self._state != SessionState.ACTIVE:
+            return False
+        return None
+
     async def handle_possible_expiry(self, request_generation: int) -> bool:
         """Fence stale 401/302 signals and run a singleflight confirmation probe."""
-        if request_generation != self._generation or self._state != SessionState.ACTIVE:
-            return False
+        pre = self._check_expiry_precondition(request_generation)
+        if pre is not None:
+            return pre
 
         observed_seq = self._probe_seq
+        callbacks_to_invoke: list[Callable[[], Awaitable[None]]] = []
+        confirmed_expired = False
 
         async with self._expiry_probe_lock:
             if request_generation != self._generation:
@@ -711,7 +787,10 @@ class SessionManager:
             ):
                 return self._last_probe_expired
 
-            if self._state != SessionState.ACTIVE or self._creds is None:
+            pre = self._check_expiry_precondition(request_generation)
+            if pre is not None:
+                return pre
+            if self._creds is None:
                 return False
 
             # Yield one loop turn while holding the singleflight lock so concurrent
@@ -719,27 +798,24 @@ class SessionManager:
             # coalesce onto this probe instead of issuing duplicate requests.
             await asyncio.sleep(0)
 
-            if (
-                request_generation != self._generation
-                or self._state != SessionState.ACTIVE
-                or self._creds is None
-            ):
+            pre = self._check_expiry_precondition(request_generation)
+            if pre is not None:
+                return pre
+            if self._creds is None:
                 return False
 
             creds = self._creds
             try:
                 batches = await self._client.list_batches(creds)
             except AuthExpiredSignal as exc:
-                callbacks: list[Callable[[], Awaitable[None]]] = []
                 async with self._state_lock:
-                    if (
-                        request_generation != self._generation
-                        or self._state != SessionState.ACTIVE
-                    ):
-                        self._probe_seq += 1
-                        self._last_probe_generation = request_generation
-                        self._last_probe_expired = False
-                        return False
+                    pre = self._check_expiry_precondition(request_generation)
+                    if pre is not None:
+                        if not pre:
+                            self._probe_seq += 1
+                            self._last_probe_generation = request_generation
+                            self._last_probe_expired = False
+                        return pre
 
                     self._state = SessionState.EXPIRED
                     self._creds = None
@@ -768,10 +844,8 @@ class SessionManager:
                         },
                     )
                     self._emit_session_updated(snap)
-                    callbacks = list(self._on_expired_callbacks)
-
-                await self._invoke_on_expired_callbacks(callbacks)
-                return True
+                    callbacks_to_invoke = list(self._on_expired_callbacks)
+                    confirmed_expired = True
             except (RateLimitSignal, UpstreamHttpError, YnuProtocolError) as exc:
                 logger.warning(
                     "Expiry confirmation probe hit transient error (gen=%d): %s",
@@ -794,6 +868,11 @@ class SessionManager:
                 self._last_probe_generation = request_generation
                 self._last_probe_expired = False
                 return False
+
+        # Invoke listeners outside _expiry_probe_lock and _state_lock to avoid lock inversion.
+        if confirmed_expired and callbacks_to_invoke:
+            await self._invoke_on_expired_callbacks(callbacks_to_invoke)
+        return confirmed_expired
 
     def start_heartbeat(self) -> None:
         """Start the background idle-only session keepalive task (idempotent)."""
@@ -818,12 +897,28 @@ class SessionManager:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
+    def _next_heartbeat_sleep_sec(self) -> float:
+        interval = self._config.heartbeat_interval_sec
+        if (
+            self._state != SessionState.ACTIVE
+            or self._creds is None
+            or self._last_activity_monotonic is None
+        ):
+            return interval
+        idle_sec = max(0.0, self._clock() - self._last_activity_monotonic)
+        remaining = self._heartbeat_idle_threshold_sec - idle_sec
+        if remaining <= 0.0:
+            return interval
+        floor = min(interval, 0.01)
+        return max(floor, min(interval, remaining))
+
     async def _heartbeat_loop(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
+            timeout = self._next_heartbeat_sleep_sec()
             try:
                 await asyncio.wait_for(
                     stop_event.wait(),
-                    timeout=self._config.heartbeat_interval_sec,
+                    timeout=timeout,
                 )
                 return
             except TimeoutError:

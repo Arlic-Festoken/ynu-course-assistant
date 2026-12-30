@@ -70,8 +70,7 @@ class EventSubscription(AsyncIterator[AppEvent]):
     ) -> None:
         await self.aclose()
 
-    async def aclose(self) -> None:
-        """Unregister this subscriber from its EventBus cleanly."""
+    def _detach(self) -> None:
         if not self._closed:
             self._closed = True
             self._local_close_event.set()
@@ -79,6 +78,10 @@ class EventSubscription(AsyncIterator[AppEvent]):
                 self._finalizer.detach()
                 self._finalizer = None
             self._bus._unsubscribe(self._queue)
+
+    async def aclose(self) -> None:
+        """Unregister this subscriber from its EventBus cleanly."""
+        self._detach()
 
     async def __anext__(self) -> AppEvent:
         if self._closed:
@@ -108,11 +111,11 @@ class EventSubscription(AsyncIterator[AppEvent]):
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
         except BaseException:
+            self._detach()
             for task in all_tasks:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*all_tasks, return_exceptions=True)
-            await self.aclose()
             raise
 
         if local_close_task in done and self._closed:
