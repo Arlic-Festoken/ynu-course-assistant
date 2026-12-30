@@ -965,13 +965,14 @@ class YnuApiClient:
 
         total_count = parse_int_field(payload.get("totalCount"), default=0)
         if total_count == 0 and items:
-            total_count = len(items)
+            total_count = len(raw_list)
 
         return CourseSearchPage(
             items=items,
             total_count=total_count,
             page_number=page_number,
             page_size=page_size,
+            raw_row_count=len(raw_list),
         )
 
     async def submit_selection(

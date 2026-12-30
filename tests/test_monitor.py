@@ -33,6 +33,8 @@ from ynu_course_assistant.protocol import (
     AuthExpiredSignal,
     CourseSearchPage,
     CourseType,
+    RateLimitSignal,
+    SelectedCourse,
     UpstreamHttpError,
     YnuApiClient,
 )
@@ -926,6 +928,425 @@ async def test_monitor_start_validation_pause_resume_and_shutdown(
         assert monitor.snapshot().state == MonitorState.IDLE
         # Repeated shutdown is a safe no-op
         await monitor.shutdown()
+    finally:
+        await monitor.shutdown()
+        bus.close()
+        await client.aclose()
+
+
+async def test_nested_multipage_pagination_uses_raw_row_count(
+    app_config: AppConfig,
+    state_db: StateDB,
+    session_store: SessionStore,
+) -> None:
+    """Nested TJKC/FANKC pages return more flattened tcList items than parent dataList rows."""
+    client, mock_state, bus, session_manager, _rate_limiter, monitor, _clock = await _build_stack(
+        app_config,
+        state_db,
+        session_store,
+        max_query_pages=3,
+    )
+    try:
+        snap = await _login(session_manager)
+        batch_code = snap.batch_code
+
+        # Populate 505 distinct parent courses under TJKC, each with 2 sections (1010 items total).
+        # Page 0 returns raw_row_count=500 (1000 flattened items) against total_count=505.
+        for idx in range(505):
+            for suffix in ("A", "B"):
+                tc_id = f"TC_NESTED_{idx:04d}_{suffix}"
+                is_target = idx == 503 and suffix == "B"
+                mock_state.courses[tc_id] = MockCourseRecord(
+                    teaching_class_id=tc_id,
+                    course_number=f"NEST_{idx:04d}",
+                    course_name="嵌套分页课程",
+                    teacher_name=f"教师{suffix}",
+                    course_type_code="TJKC",
+                    course_type_name="推荐课程",
+                    capacity=40,
+                    selected_count=39 if is_target else 40,
+                    is_full=not is_target,
+                )
+
+        # Verify YnuApiClient.query_courses populates raw_row_count=500 while len(items)=1000
+        creds = session_manager.get_auth_context()
+        direct_page0 = await client.query_courses(
+            creds,
+            student_code=snap.student_code,
+            campus=snap.campus,
+            batch_code=batch_code,
+            course_type=CourseType.RECOMMEND,
+            query_content="嵌套分页课程",
+            page_number=0,
+            page_size=500,
+        )
+        assert direct_page0.raw_row_count == 500
+        assert len(direct_page0.items) == 1000
+        assert direct_page0.total_count == 505
+
+        target_item = state_db.upsert_watch_item(
+            batch_code=batch_code,
+            teaching_class_id="TC_NESTED_0503_B",
+            course_number="",
+            course_name="嵌套分页课程",
+            teacher_name="教师B",
+            course_type_code="TJKC",
+        )
+
+        mock_state.recorded_requests.clear()
+        await monitor.run_one_cycle()
+
+        rec_reqs = [
+            req
+            for req in mock_state.recorded_requests
+            if req["path"].endswith("/elective/recommendedCourse.do")
+        ]
+        assert len(rec_reqs) == 2
+        assert [
+            json.loads(req["form"]["querySetting"])["pageNumber"] for req in rec_reqs
+        ] == ["0", "1"]
+
+        refreshed = state_db.get_watch_item(target_item.id)
+        assert refreshed is not None
+        assert refreshed.status == WatchStatus.CONFIRMED
+        assert monitor.snapshot().state == MonitorState.IDLE
+    finally:
+        await monitor.shutdown()
+        bus.close()
+        await client.aclose()
+
+
+async def test_inflight_cancel_does_not_clobber_auth_expired_with_rate_limit_or_server_error(
+    app_config: AppConfig,
+    state_db: StateDB,
+    session_store: SessionStore,
+) -> None:
+    """In-flight 403/502 returning after _on_session_expired must not clobber state or back off."""
+    client, mock_state, bus, session_manager, rate_limiter, monitor, _clock = await _build_stack(
+        app_config,
+        state_db,
+        session_store,
+        heartbeat_idle_threshold_sec=0.0,
+    )
+    try:
+        snap = await _login(session_manager)
+        batch_code = snap.batch_code
+
+        mock_state.courses["TC_TJKC_001"].selected_count = 60
+        mock_state.courses["TC_TJKC_001"].is_full = True
+        state_db.upsert_watch_item(
+            batch_code=batch_code,
+            teaching_class_id="TC_TJKC_001",
+            course_number="CS101",
+            course_name="数据结构与算法",
+            teacher_name="张伟",
+            course_type_code="TJKC",
+        )
+
+        for injected_exc, setup_counter in (
+            (RateLimitSignal(status_code=403, detail="WAF"), "rate_limit"),
+            (UpstreamHttpError(status_code=502, detail="Bad Gateway"), "server_error"),
+        ):
+            if session_manager.snapshot().state != SessionState.ACTIVE:
+                await _login(session_manager)
+            rate_limiter.reset_breaker()
+
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def _gated_query(
+                creds: AuthContext,
+                *,
+                student_code: str,
+                campus: str,
+                batch_code: str,
+                course_type: CourseType,
+                query_content: str,
+                page_number: int = 0,
+                page_size: int = 50,
+                _entered: asyncio.Event = entered,
+                _release: asyncio.Event = release,
+                _exc: Exception = injected_exc,
+            ) -> CourseSearchPage:
+                _entered.set()
+                await _release.wait()
+                raise _exc
+
+            client.query_courses = _gated_query  # type: ignore[method-assign]
+            await monitor.start()
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+            # Prime counters right up to the circuit-breaker trip threshold so any unguarded
+            # record_rate_limit()/record_server_error() call would flip state to PAUSED_RATE_LIMITED
+            if setup_counter == "rate_limit":
+                rate_limiter.record_rate_limit()
+                rate_limiter.record_rate_limit()
+                expected_rl = rate_limiter.consecutive_rate_limits
+            else:
+                for _ in range(4):
+                    rate_limiter.record_server_error()
+                expected_se = rate_limiter.consecutive_server_errors
+
+            sub = bus.subscribe()
+
+            # Concurrently expire session via heartbeat while query_courses is in flight
+            mock_state.expire_current_session()
+            await asyncio.wait_for(session_manager._heartbeat_tick(), timeout=2.0)
+            assert monitor.snapshot().state == MonitorState.PAUSED_AUTH_EXPIRED
+
+            # Now let the in-flight query fail with 403 or 502
+            release.set()
+            await asyncio.wait_for(monitor.shutdown(), timeout=2.0)
+            events = await _drain_sub(sub)
+
+            final_snap = monitor.snapshot()
+            assert final_snap.state == MonitorState.PAUSED_AUTH_EXPIRED
+            assert final_snap.backoff_until is None
+            assert final_snap.cycles_completed == 0
+            if setup_counter == "rate_limit":
+                assert rate_limiter.consecutive_rate_limits == expected_rl
+            else:
+                assert rate_limiter.consecutive_server_errors == expected_se
+            assert not any(
+                ev.type == "monitor_updated"
+                and (
+                    ev.payload.get("state") == MonitorState.PAUSED_RATE_LIMITED.value
+                    or ev.payload.get("backoff_until") is not None
+                )
+                for ev in events
+            )
+    finally:
+        await monitor.shutdown()
+        bus.close()
+        await client.aclose()
+
+
+async def test_start_revalidates_after_draining_prior_loop_task(
+    app_config: AppConfig,
+    state_db: StateDB,
+    session_store: SessionStore,
+) -> None:
+    """start() must re-validate preconditions AFTER draining any unwinding prior loop task."""
+    client, mock_state, bus, session_manager, _rate_limiter, monitor, _clock = await _build_stack(
+        app_config,
+        state_db,
+        session_store,
+        heartbeat_idle_threshold_sec=0.0,
+    )
+    try:
+        snap = await _login(session_manager)
+        batch_code = snap.batch_code
+
+        item = state_db.upsert_watch_item(
+            batch_code=batch_code,
+            teaching_class_id="TC_TJKC_001",
+            course_number="CS101",
+            course_name="数据结构与算法",
+            teacher_name="张伟",
+            course_type_code="TJKC",
+        )
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _gated_query(
+            creds: AuthContext,
+            *,
+            student_code: str,
+            campus: str,
+            batch_code: str,
+            course_type: CourseType,
+            query_content: str,
+            page_number: int = 0,
+            page_size: int = 50,
+        ) -> CourseSearchPage:
+            entered.set()
+            await release.wait()
+            return CourseSearchPage(
+                items=[],
+                total_count=0,
+                page_number=page_number,
+                page_size=page_size,
+                raw_row_count=0,
+            )
+
+        client.query_courses = _gated_query  # type: ignore[method-assign]
+        await monitor.start()
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+        # Heartbeat expires session -> monitor is PAUSED_AUTH_EXPIRED while old loop still awaits
+        mock_state.expire_current_session()
+        await asyncio.wait_for(session_manager._heartbeat_tick(), timeout=2.0)
+        assert monitor.snapshot().state == MonitorState.PAUSED_AUTH_EXPIRED
+
+        # User re-logs in, then calls start() while the old loop task is still draining
+        await _login(session_manager)
+        start_task = asyncio.create_task(monitor.start())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not start_task.done()
+
+        # While start() is draining the prior loop, the sole watch item is removed!
+        state_db.update_watch_status(item.id, WatchStatus.REMOVED)
+        release.set()
+
+        with pytest.raises(MonitorStartError):
+            await asyncio.wait_for(start_task, timeout=2.0)
+        assert monitor.snapshot().state != MonitorState.RUNNING
+
+        # Also verify logout while draining prior loop raises MonitorStartError
+        state_db.upsert_watch_item(
+            batch_code=batch_code,
+            teaching_class_id="TC_TJKC_001",
+            course_number="CS101",
+            course_name="数据结构与算法",
+            teacher_name="张伟",
+            course_type_code="TJKC",
+        )
+        entered.clear()
+        release.clear()
+        await monitor.start()
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+        mock_state.expire_current_session()
+        await asyncio.wait_for(session_manager._heartbeat_tick(), timeout=2.0)
+        await _login(session_manager)
+
+        start_task2 = asyncio.create_task(monitor.start())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        await session_manager.logout()
+        release.set()
+
+        with pytest.raises(MonitorStartError):
+            await asyncio.wait_for(start_task2, timeout=2.0)
+        assert monitor.snapshot().state != MonitorState.RUNNING
+    finally:
+        await monitor.shutdown()
+        bus.close()
+        await client.aclose()
+
+
+async def test_transient_full_phrases_negative_success_delayed_verify_and_is_full_flag(
+    app_config: AppConfig,
+    state_db: StateDB,
+    session_store: SessionStore,
+) -> None:
+    """Cover '已选满', negative '未成功', verify-attempt-2 confirmation, and isFull='1'."""
+    client, mock_state, bus, session_manager, _rate_limiter, monitor, clock = await _build_stack(
+        app_config,
+        state_db,
+        session_store,
+        verify_max_attempts=3,
+        verify_interval_sec=1.5,
+    )
+    try:
+        snap = await _login(session_manager)
+        batch_code = snap.batch_code
+
+        # 1. "该教学班已选满" must stay WATCHING (NOT misclassified as BLOCKED via "已选")
+        #    and must NOT call courseResult.do.
+        mock_state.release_seat("TC_TJKC_001", seats=1)
+        mock_state.set_next_select_error("TC_TJKC_001", "该教学班已选满")
+        item_full_phrase = state_db.upsert_watch_item(
+            batch_code=batch_code,
+            teaching_class_id="TC_TJKC_001",
+            course_number="CS101",
+            course_name="数据结构与算法",
+            teacher_name="张伟",
+            course_type_code="TJKC",
+        )
+
+        # 2. "选课未成功" must NOT match tentative success ("成功") or trigger 3 verify probes.
+        mock_state.release_seat("TC_FANKC_001", seats=1)
+        mock_state.set_next_select_error("TC_FANKC_001", "选课未成功，请稍后再试")
+        item_neg_success = state_db.upsert_watch_item(
+            batch_code=batch_code,
+            teaching_class_id="TC_FANKC_001",
+            course_number="SE301",
+            course_name="软件工程导论",
+            teacher_name="赵敏",
+            course_type_code="FANKC",
+        )
+
+        # 3. isFull="1" (TC_TJKC_FULL_FLAG has capacity=40, selected=38, isFull=True)
+        #    must NEVER trigger submit_selection.
+        item_full_flag = state_db.upsert_watch_item(
+            batch_code=batch_code,
+            teaching_class_id="TC_TJKC_FULL_FLAG",
+            course_number="CS205",
+            course_name="操作系统原理",
+            teacher_name="王强",
+            course_type_code="TJKC",
+        )
+
+        mock_state.recorded_requests.clear()
+        await monitor.run_one_cycle()
+
+        rec_full_phrase = state_db.get_watch_item(item_full_phrase.id)
+        rec_neg_success = state_db.get_watch_item(item_neg_success.id)
+        rec_full_flag = state_db.get_watch_item(item_full_flag.id)
+        assert rec_full_phrase is not None and rec_full_phrase.status == WatchStatus.WATCHING
+        assert rec_neg_success is not None and rec_neg_success.status == WatchStatus.WATCHING
+        assert rec_full_flag is not None and rec_full_flag.status == WatchStatus.WATCHING
+
+        # Neither "该教学班已选满" nor "选课未成功" should have triggered courseResult.do!
+        assert _count_path(mock_state, "/elective/courseResult.do") == 0
+        # Only TC_TJKC_001 and TC_FANKC_001 hit volunteer.do; TC_TJKC_FULL_FLAG was skipped!
+        volunteer_ids = [
+            json.loads(req["form"]["addParam"])["data"]["teachingClassId"]
+            for req in mock_state.recorded_requests
+            if req["path"].endswith("/elective/volunteer.do")
+        ]
+        assert volunteer_ids == ["TC_TJKC_001", "TC_FANKC_001"]
+
+        # 4. Delayed confirmation on verify attempt 2 (attempt 1 omits, attempt 2 includes)
+        state_db.update_watch_status(item_full_phrase.id, WatchStatus.REMOVED)
+        state_db.update_watch_status(item_neg_success.id, WatchStatus.REMOVED)
+        state_db.update_watch_status(item_full_flag.id, WatchStatus.REMOVED)
+
+        mock_state.release_seat("TC_XGXK_001", seats=1)
+        item_delayed = state_db.upsert_watch_item(
+            batch_code=batch_code,
+            teaching_class_id="TC_XGXK_001",
+            course_number="GE101",
+            course_name="云南民族文化赏析",
+            teacher_name="周琳",
+            course_type_code="XGXK",
+        )
+
+        orig_list_selected = client.list_selected_courses
+        verify_calls = 0
+
+        async def _delayed_list_selected(
+            creds: AuthContext,
+            *,
+            student_code: str,
+            batch_code: str,
+        ) -> list[SelectedCourse]:
+            nonlocal verify_calls
+            verify_calls += 1
+            results = await orig_list_selected(
+                creds,
+                student_code=student_code,
+                batch_code=batch_code,
+            )
+            if verify_calls == 1:
+                return [c for c in results if c.teaching_class_id != "TC_XGXK_001"]
+            return results
+
+        client.list_selected_courses = _delayed_list_selected  # type: ignore[method-assign]
+        clock.sleeps.clear()
+
+        await monitor.run_one_cycle()
+
+        assert verify_calls == 2
+        assert clock.sleeps.count(1.5) == 1
+        rec_delayed = state_db.get_watch_item(item_delayed.id)
+        assert rec_delayed is not None
+        assert rec_delayed.status == WatchStatus.CONFIRMED
+        assert rec_delayed.confirmed_at is not None
+        assert monitor.snapshot().state == MonitorState.IDLE
     finally:
         await monitor.shutdown()
         bus.close()

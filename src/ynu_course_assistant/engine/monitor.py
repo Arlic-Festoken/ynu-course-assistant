@@ -17,6 +17,7 @@ from ynu_course_assistant.engine.rate_limiter import RateLimiter
 from ynu_course_assistant.engine.session_manager import (
     SessionManager,
     SessionNotActiveError,
+    SessionSnapshot,
     SessionState,
 )
 from ynu_course_assistant.protocol import (
@@ -36,6 +37,15 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_QUERY_PAGE_SIZE: int = 500
 
+TRANSIENT_REJECTION_KEYWORDS: tuple[str, ...] = (
+    "已满",
+    "已选满",
+    "已选完",
+    "名额不足",
+    "容量已满",
+    "人数已满",
+)
+
 PERMANENT_REJECTION_KEYWORDS: tuple[str, ...] = (
     "学分",
     "冲突",
@@ -47,6 +57,11 @@ PERMANENT_REJECTION_KEYWORDS: tuple[str, ...] = (
     "年级",
     "限制",
     "禁选",
+)
+
+_NEGATIVE_SUCCESS_PHRASES: tuple[str, ...] = (
+    "未成功",
+    "不成功",
 )
 
 _IDLE_REASON_ALL_DONE = "所有目标课程已处理完成"
@@ -63,11 +78,19 @@ def _utc_now_iso() -> str:
 
 
 def _is_tentative_success(code: str, msg: str) -> bool:
-    return code == "1" or "成功" in msg
+    if code == "1":
+        return True
+    return "成功" in msg and not any(neg in msg for neg in _NEGATIVE_SUCCESS_PHRASES)
+
+
+def _is_transient_full_rejection(msg: str) -> bool:
+    return any(keyword in msg for keyword in TRANSIENT_REJECTION_KEYWORDS)
 
 
 def _is_permanent_rejection(code: str, msg: str) -> bool:
     if _is_tentative_success(code, msg):
+        return False
+    if _is_transient_full_rejection(msg):
         return False
     return any(keyword in msg for keyword in PERMANENT_REJECTION_KEYWORDS)
 
@@ -177,6 +200,17 @@ class CourseMonitor:
     def _count_active_watching(self, batch_code: str) -> int:
         watching, _ = self._count_batch_statuses(batch_code)
         return watching
+
+    def _validate_start_preconditions(self) -> tuple[SessionSnapshot, int]:
+        session_snap = self._session_manager.snapshot()
+        if session_snap.state != SessionState.ACTIVE:
+            raise MonitorStartError("请先完成登录后再启动监控")
+        if not session_snap.batch_code:
+            raise MonitorStartError("当前没有有效的选课轮次，无法启动监控")
+        active_count = self._count_active_watching(session_snap.batch_code)
+        if active_count == 0:
+            raise MonitorStartError("当前选课轮次下没有处于监控中的目标课程")
+        return (session_snap, active_count)
 
     def snapshot(self) -> MonitorSnapshot:
         """Return a live secret-free snapshot of monitor state and active-batch counts."""
@@ -325,26 +359,20 @@ class CourseMonitor:
     async def start(self) -> MonitorSnapshot:
         """Validate session & active watch items, reset breaker, and start background loop."""
         async with self._lifecycle_lock:
-            session_snap = self._session_manager.snapshot()
-            if session_snap.state != SessionState.ACTIVE:
-                raise MonitorStartError("请先完成登录后再启动监控")
-            if not session_snap.batch_code:
-                raise MonitorStartError("当前没有有效的选课轮次，无法启动监控")
-
-            active_count = self._count_active_watching(session_snap.batch_code)
-            if active_count == 0:
-                raise MonitorStartError("当前选课轮次下没有处于监控中的目标课程")
-
             if (
                 self._state == MonitorState.RUNNING
                 and self._loop_task is not None
                 and not self._loop_task.done()
             ):
+                self._validate_start_preconditions()
                 return self.snapshot()
 
             if self._loop_task is not None:
                 self._cancel_event.set()
                 await self._await_existing_loop_task()
+
+            # Validate synchronously after any prior loop exits to prevent TOCTOU races.
+            session_snap, active_count = self._validate_start_preconditions()
 
             self._rate_limiter.reset_breaker()
             self._cancel_event.clear()
@@ -426,8 +454,9 @@ class CourseMonitor:
             page_number=page_number,
             page_size=page_size,
         )
-        self._rate_limiter.record_success()
-        self._session_manager.mark_activity()
+        if not self._cancel_event.is_set():
+            self._rate_limiter.record_success()
+            self._session_manager.mark_activity()
         return page
 
     async def _paced_submit_selection(
@@ -449,8 +478,9 @@ class CourseMonitor:
             teaching_class_id=teaching_class_id,
             course_type=course_type,
         )
-        self._rate_limiter.record_success()
-        self._session_manager.mark_activity()
+        if not self._cancel_event.is_set():
+            self._rate_limiter.record_success()
+            self._session_manager.mark_activity()
         return result
 
     async def _paced_list_selected_courses(
@@ -466,11 +496,14 @@ class CourseMonitor:
             student_code=student_code,
             batch_code=batch_code,
         )
-        self._rate_limiter.record_success()
-        self._session_manager.mark_activity()
+        if not self._cancel_event.is_set():
+            self._rate_limiter.record_success()
+            self._session_manager.mark_activity()
         return selected
 
     async def _sleep_backoff(self, backoff_sec: float) -> _CycleOutcome:
+        if self._cancel_event.is_set():
+            return _CycleOutcome.STOPPED
         self._backoff_until = (
             datetime.now(UTC) + timedelta(seconds=backoff_sec)
         ).isoformat()
@@ -488,6 +521,8 @@ class CourseMonitor:
         return _CycleOutcome.BACKED_OFF
 
     def _handle_session_not_active(self) -> _CycleOutcome:
+        if self._cancel_event.is_set():
+            return _CycleOutcome.STOPPED
         session_state = self._session_manager.snapshot().state
         if session_state == SessionState.EXPIRED:
             self._transition_to_paused_auth_expired(detail="session_not_active_expired")
@@ -496,9 +531,13 @@ class CourseMonitor:
         return _CycleOutcome.STOPPED
 
     async def _handle_auth_expired(self, exc: AuthExpiredSignal) -> _CycleOutcome:
+        if self._cancel_event.is_set():
+            return _CycleOutcome.STOPPED
         confirmed = await self._session_manager.handle_possible_expiry(exc.generation)
         if confirmed:
             self._transition_to_paused_auth_expired(detail=exc.detail)
+            return _CycleOutcome.STOPPED
+        if self._cancel_event.is_set():
             return _CycleOutcome.STOPPED
         self._db.append_log(
             level="WARN",
@@ -509,6 +548,8 @@ class CourseMonitor:
         return _CycleOutcome.COMPLETED
 
     async def _handle_rate_limit(self, exc: RateLimitSignal) -> _CycleOutcome:
+        if self._cancel_event.is_set():
+            return _CycleOutcome.STOPPED
         should_pause, backoff_sec = self._rate_limiter.record_rate_limit()
         details: dict[str, Any] = {
             "status_code": exc.status_code,
@@ -533,6 +574,8 @@ class CourseMonitor:
         return await self._sleep_backoff(backoff_sec)
 
     async def _handle_server_error(self, exc: YnuProtocolError) -> _CycleOutcome:
+        if self._cancel_event.is_set():
+            return _CycleOutcome.STOPPED
         should_pause, backoff_sec = self._rate_limiter.record_server_error()
         status_code = exc.status_code if isinstance(exc, UpstreamHttpError) else None
         details: dict[str, Any] = {
@@ -565,6 +608,33 @@ class CourseMonitor:
             message=f"教务系统请求异常（{type(exc).__name__}），稍后重试",
             details=details,
         )
+        return _CycleOutcome.COMPLETED
+
+    async def _handle_upstream_error(
+        self,
+        exc: SessionNotActiveError | YnuProtocolError,
+    ) -> _CycleOutcome:
+        if self._cancel_event.is_set():
+            return _CycleOutcome.STOPPED
+        if isinstance(exc, SessionNotActiveError):
+            return self._handle_session_not_active()
+        if isinstance(exc, AuthExpiredSignal):
+            return await self._handle_auth_expired(exc)
+        if isinstance(exc, RateLimitSignal):
+            return await self._handle_rate_limit(exc)
+        return await self._handle_server_error(exc)
+
+    def _check_all_done(self, *, fallback_batch_code: str) -> _CycleOutcome:
+        if self._cancel_event.is_set():
+            return _CycleOutcome.STOPPED
+        session_snap = self._session_manager.snapshot()
+        if session_snap.state != SessionState.ACTIVE:
+            return self._handle_session_not_active()
+        current_batch = session_snap.batch_code or fallback_batch_code
+        if self._count_active_watching(current_batch) == 0:
+            self._cycles_completed += 1
+            self._transition_to_idle(_IDLE_REASON_ALL_DONE)
+            return _CycleOutcome.STOPPED
         return _CycleOutcome.COMPLETED
 
     async def _verify_enrolled(
@@ -676,11 +746,7 @@ class CourseMonitor:
                         retired_record.model_dump(mode="json"),
                     )
 
-        if self._count_active_watching(active_batch_code) == 0:
-            self._cycles_completed += 1
-            self._transition_to_idle(_IDLE_REASON_ALL_DONE)
-            return _CycleOutcome.STOPPED
-        return _CycleOutcome.COMPLETED
+        return self._check_all_done(fallback_batch_code=active_batch_code)
 
     def _record_ghost_seat(self, *, item: WatchItemRecord, course: CourseClass) -> None:
         self._db.update_watch_status(
@@ -726,13 +792,9 @@ class CourseMonitor:
                 teaching_class_id=item.teaching_class_id,
                 course_type=course_type,
             )
-        except SessionNotActiveError:
-            return self._handle_session_not_active()
-        except AuthExpiredSignal as exc:
-            return await self._handle_auth_expired(exc)
-        except RateLimitSignal as exc:
-            return await self._handle_rate_limit(exc)
         except UpstreamHttpError as exc:
+            if self._cancel_event.is_set():
+                return _CycleOutcome.STOPPED
             if exc.status_code is None:
                 # Uncertain network timeout/transport error after POST: verify via courseResult.do
                 uncertain_post = True
@@ -744,9 +806,12 @@ class CourseMonitor:
                     details={"watch_item_id": item.id, "detail": exc.detail},
                 )
             else:
-                return await self._handle_server_error(exc)
-        except YnuProtocolError as exc:
-            return await self._handle_server_error(exc)
+                return await self._handle_upstream_error(exc)
+        except (SessionNotActiveError, YnuProtocolError) as exc:
+            return await self._handle_upstream_error(exc)
+
+        if self._cancel_event.is_set():
+            return _CycleOutcome.STOPPED
 
         if uncertain_post or _is_tentative_success(code, msg):
             try:
@@ -755,14 +820,11 @@ class CourseMonitor:
                     student_code=student_code,
                     batch_code=active_batch_code,
                 )
-            except SessionNotActiveError:
-                return self._handle_session_not_active()
-            except AuthExpiredSignal as exc:
-                return await self._handle_auth_expired(exc)
-            except RateLimitSignal as exc:
-                return await self._handle_rate_limit(exc)
-            except (UpstreamHttpError, YnuProtocolError) as exc:
-                return await self._handle_server_error(exc)
+            except (SessionNotActiveError, YnuProtocolError) as exc:
+                return await self._handle_upstream_error(exc)
+
+            if self._cancel_event.is_set():
+                return _CycleOutcome.STOPPED
 
             if enrolled:
                 return self._confirm_item(
@@ -781,14 +843,11 @@ class CourseMonitor:
                     student_code=student_code,
                     batch_code=active_batch_code,
                 )
-            except SessionNotActiveError:
-                return self._handle_session_not_active()
-            except AuthExpiredSignal as exc:
-                return await self._handle_auth_expired(exc)
-            except RateLimitSignal as exc:
-                return await self._handle_rate_limit(exc)
-            except (UpstreamHttpError, YnuProtocolError) as exc:
-                return await self._handle_server_error(exc)
+            except (SessionNotActiveError, YnuProtocolError) as exc:
+                return await self._handle_upstream_error(exc)
+
+            if self._cancel_event.is_set():
+                return _CycleOutcome.STOPPED
 
             if any(c.teaching_class_id == item.teaching_class_id for c in selected):
                 return self._confirm_item(
@@ -818,11 +877,7 @@ class CourseMonitor:
                 },
             )
             self._emit_watch_updated(item.id)
-            if self._count_active_watching(active_batch_code) == 0:
-                self._cycles_completed += 1
-                self._transition_to_idle(_IDLE_REASON_ALL_DONE)
-                return _CycleOutcome.STOPPED
-            return _CycleOutcome.COMPLETED
+            return self._check_all_done(fallback_batch_code=active_batch_code)
 
         # Transient full / busy rejection: log INFO and keep WATCHING for next cycle.
         transient_msg = msg or "名额已满"
@@ -857,6 +912,9 @@ class CourseMonitor:
         await self._run_one_cycle_internal()
 
     async def _run_one_cycle_internal(self) -> _CycleOutcome:
+        if self._cancel_event.is_set():
+            return _CycleOutcome.STOPPED
+
         session_snap = self._session_manager.snapshot()
         if session_snap.state != SessionState.ACTIVE or not session_snap.batch_code:
             return self._handle_session_not_active()
@@ -943,31 +1001,27 @@ class CourseMonitor:
                         page_number=page_num,
                         page_size=DEFAULT_QUERY_PAGE_SIZE,
                     )
-                except SessionNotActiveError:
-                    return self._handle_session_not_active()
-                except AuthExpiredSignal as exc:
-                    outcome = await self._handle_auth_expired(exc)
+                except (SessionNotActiveError, YnuProtocolError) as exc:
+                    outcome = await self._handle_upstream_error(exc)
                     if outcome != _CycleOutcome.COMPLETED:
                         return outcome
                     group_query_failed = True
                     break
-                except RateLimitSignal as exc:
-                    return await self._handle_rate_limit(exc)
-                except (UpstreamHttpError, YnuProtocolError) as exc:
-                    outcome = await self._handle_server_error(exc)
-                    if outcome != _CycleOutcome.COMPLETED:
-                        return outcome
-                    group_query_failed = True
-                    break
+
+                if self._cancel_event.is_set():
+                    return _CycleOutcome.STOPPED
 
                 for course in page.items:
                     if course.teaching_class_id in target_ids:
                         matched_by_tc_id[course.teaching_class_id] = course
 
-                fetched_count += len(page.items)
+                page_row_count = (
+                    page.raw_row_count if page.raw_row_count is not None else len(page.items)
+                )
+                fetched_count += page_row_count
                 if target_ids.issubset(matched_by_tc_id.keys()):
                     break
-                if not page.items:
+                if not page.items or page_row_count <= 0:
                     break
                 if fetched_count >= page.total_count:
                     break
@@ -1022,8 +1076,16 @@ class CourseMonitor:
                 if step_outcome != _CycleOutcome.COMPLETED:
                     return step_outcome
 
+        if self._cancel_event.is_set():
+            return _CycleOutcome.STOPPED
+
+        end_session_snap = self._session_manager.snapshot()
+        if end_session_snap.state != SessionState.ACTIVE:
+            return self._handle_session_not_active()
+
         self._cycles_completed += 1
-        if self._count_active_watching(active_batch_code) == 0:
+        current_batch = end_session_snap.batch_code or active_batch_code
+        if self._count_active_watching(current_batch) == 0:
             self._transition_to_idle(_IDLE_REASON_ALL_DONE)
             return _CycleOutcome.STOPPED
         return _CycleOutcome.COMPLETED
@@ -1054,16 +1116,19 @@ class CourseMonitor:
             return
         except Exception:
             logger.exception("Unhandled error in CourseMonitor background loop")
-            self._db.append_log(
-                level="ERROR",
-                event_type="monitor_loop_error",
-                message="监控循环发生未预期错误，已自动暂停",
-            )
             if self._state == MonitorState.RUNNING:
                 self._state = MonitorState.PAUSED_MANUAL
                 self._pause_reason = "监控循环发生未预期错误，已自动暂停"
                 self._next_poll_deadline = None
                 self._backoff_until = None
+                try:
+                    self._db.append_log(
+                        level="ERROR",
+                        event_type="monitor_loop_error",
+                        message="监控循环发生未预期错误，已自动暂停",
+                    )
+                except Exception:
+                    logger.exception("Failed to write monitor_loop_error audit log")
                 self._emit_monitor_updated()
         finally:
             self._next_poll_deadline = None
@@ -1077,4 +1142,5 @@ __all__ = [
     "MonitorStartError",
     "MonitorState",
     "PERMANENT_REJECTION_KEYWORDS",
+    "TRANSIENT_REJECTION_KEYWORDS",
 ]

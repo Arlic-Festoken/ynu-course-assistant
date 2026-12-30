@@ -162,6 +162,7 @@ class CourseSearchPage(BaseModel):
     total_count: int
     page_number: int
     page_size: int
+    raw_row_count: int | None = None
 
 
 class SelectedCourse(BaseModel):
