@@ -1,7 +1,13 @@
-"""Preflight checks, rate limiting, SSE event bus, and session management."""
+"""Preflight checks, rate limiting, SSE event bus, session management, and course monitor."""
 
 from __future__ import annotations
 
+from ynu_course_assistant.engine.monitor import (
+    CourseMonitor,
+    MonitorSnapshot,
+    MonitorStartError,
+    MonitorState,
+)
 from ynu_course_assistant.engine.notifier import (
     AppEvent,
     EventBus,
@@ -23,8 +29,12 @@ __all__ = [
     "AppEvent",
     "BatchNotFoundError",
     "ChallengeInvalidError",
+    "CourseMonitor",
     "EventBus",
     "EventSubscription",
+    "MonitorSnapshot",
+    "MonitorStartError",
+    "MonitorState",
     "Notifier",
     "PreflightReport",
     "Priority",
