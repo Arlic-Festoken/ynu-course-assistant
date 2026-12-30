@@ -28,7 +28,10 @@ _PRIORITY_RANK: dict[str, int] = {
 def _require_finite_float(name: str, value: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite number")
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
     if not math.isfinite(numeric):
         raise ValueError(f"{name} must be a finite number, got {value!r}")
     return numeric
@@ -62,7 +65,8 @@ def _validate_min_request_gap(gap_sec: float) -> float:
 class _Waiter:
     priority_rank: int
     seq: int
-    future: asyncio.Future[tuple[float, float | None]] = field(compare=False)
+    future: asyncio.Future[None] = field(compare=False)
+    settled: asyncio.Future[None] = field(compare=False)
     cancel_event: asyncio.Event | None = field(default=None, compare=False)
     cancelled: bool = field(default=False, compare=False)
 
@@ -95,6 +99,7 @@ class RateLimiter:
         self._last_grant_at: float | None = None
         self._seq: int = 0
         self._waiters: list[_Waiter] = []
+        self._inflight_waiter: _Waiter | None = None
         self._drain_task: asyncio.Task[None] | None = None
 
     @property
@@ -177,6 +182,11 @@ class RateLimiter:
             or (waiter.cancel_event is not None and waiter.cancel_event.is_set())
         )
 
+    @staticmethod
+    def _settle_waiter(waiter: _Waiter) -> None:
+        if not waiter.settled.done():
+            waiter.settled.set_result(None)
+
     def _prune_cancelled_waiters(self) -> None:
         while self._waiters and self._is_waiter_dead(self._waiters[0]):
             heapq.heappop(self._waiters)
@@ -184,6 +194,11 @@ class RateLimiter:
     def _has_live_waiters(self) -> bool:
         self._prune_cancelled_waiters()
         return any(not self._is_waiter_dead(w) for w in self._waiters)
+
+    def _has_active_work(self) -> bool:
+        if self._has_live_waiters():
+            return True
+        return self._inflight_waiter is not None and not self._inflight_waiter.settled.done()
 
     def _pop_next_live_waiter(self) -> _Waiter | None:
         while self._waiters:
@@ -197,7 +212,7 @@ class RateLimiter:
             self._drain_task = asyncio.create_task(self._drain_queue())
 
     def _cancel_drain_if_idle_nowait(self) -> None:
-        if self._has_live_waiters():
+        if self._has_active_work():
             return
         task = self._drain_task
         self._drain_task = None
@@ -205,7 +220,7 @@ class RateLimiter:
             task.cancel()
 
     async def _cancel_drain_if_idle(self) -> None:
-        if self._has_live_waiters():
+        if self._has_active_work():
             return
         task = self._drain_task
         self._drain_task = None
@@ -229,20 +244,21 @@ class RateLimiter:
                 if waiter is None:
                     return
 
-                now = self._clock()
-                prev = self._last_grant_at
-                self._last_grant_at = now
-                waiter.future.set_result((now, prev))
-
-                # Let the granted waiter resume immediately before pacing the next waiter.
-                if self._has_live_waiters():
-                    await asyncio.sleep(0)
+                self._inflight_waiter = waiter
+                try:
+                    waiter.future.set_result(None)
+                    # Wait for the granted waiter to finish any cancel_task cleanup
+                    # and either record _last_grant_at or abort before pacing next.
+                    await waiter.settled
+                finally:
+                    if self._inflight_waiter is waiter:
+                        self._inflight_waiter = None
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             while self._waiters:
                 waiter = heapq.heappop(self._waiters)
-                if not waiter.future.done():
+                if not self._is_waiter_dead(waiter):
                     waiter.future.set_exception(exc)
             return
         finally:
@@ -257,10 +273,12 @@ class RateLimiter:
     async def _wait_for_slot(
         waiter: _Waiter,
         cancel_event: asyncio.Event | None,
-    ) -> tuple[float, float | None]:
+    ) -> None:
         if cancel_event is None:
-            return await waiter.future
+            await waiter.future
+            return
 
+        current_task = asyncio.current_task()
         cancel_task: asyncio.Task[bool] = asyncio.create_task(cancel_event.wait())
 
         def _on_cancel_done(task: asyncio.Task[bool]) -> None:
@@ -270,13 +288,22 @@ class RateLimiter:
 
         cancel_task.add_done_callback(_on_cancel_done)
         try:
-            return await waiter.future
+            await waiter.future
         finally:
             cancel_task.remove_done_callback(_on_cancel_done)
             if not cancel_task.done():
                 cancel_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
+                cancelling_before = (
+                    current_task.cancelling() if current_task is not None else 0
+                )
+                try:
                     await cancel_task
+                except asyncio.CancelledError:
+                    if (
+                        current_task is not None
+                        and current_task.cancelling() > cancelling_before
+                    ):
+                        raise
             else:
                 with contextlib.suppress(asyncio.CancelledError):
                     cancel_task.result()
@@ -293,9 +320,10 @@ class RateLimiter:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("RateLimiter acquire cancelled before wait")
 
-        # Fast path: no waiters queued, no active drain task, and spacing window already elapsed.
+        # Fast path: no waiters queued, no inflight waiter, no active drain task,
+        # and spacing window already elapsed.
         if (
-            not self._has_live_waiters()
+            not self._has_active_work()
             and (self._drain_task is None or self._drain_task.done())
             and self._remaining_gap() <= 0.0
         ):
@@ -308,20 +336,17 @@ class RateLimiter:
             priority_rank=_PRIORITY_RANK[priority],
             seq=self._seq,
             future=loop.create_future(),
+            settled=loop.create_future(),
             cancel_event=cancel_event,
         )
         heapq.heappush(self._waiters, waiter)
         self._ensure_drain_task()
 
         try:
-            granted_at, prev_grant_at = await self._wait_for_slot(waiter, cancel_event)
-        except asyncio.CancelledError:
+            await self._wait_for_slot(waiter, cancel_event)
+        except BaseException:
             waiter.cancelled = True
-            if waiter.future.done() and not waiter.future.cancelled():
-                with contextlib.suppress(Exception):
-                    granted_at, prev_grant_at = waiter.future.result()
-                    if self._last_grant_at == granted_at:
-                        self._last_grant_at = prev_grant_at
+            self._settle_waiter(waiter)
             if cancel_event is not None and cancel_event.is_set():
                 await self._cancel_drain_if_idle()
             else:
@@ -329,7 +354,12 @@ class RateLimiter:
             raise
 
         if cancel_event is not None and cancel_event.is_set():
-            if self._last_grant_at == granted_at:
-                self._last_grant_at = prev_grant_at
+            waiter.cancelled = True
+            self._settle_waiter(waiter)
             await self._cancel_drain_if_idle()
             raise asyncio.CancelledError("RateLimiter acquire cancelled")
+
+        # Synchronous grant completion: record timestamp and release _drain_queue
+        # with zero further awaits so the caller runs immediately at this timestamp.
+        self._last_grant_at = self._clock()
+        self._settle_waiter(waiter)

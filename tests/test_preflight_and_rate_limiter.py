@@ -6,6 +6,7 @@ import math
 import platform
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 import httpx
 import pytest
@@ -453,3 +454,286 @@ def test_rate_limiter_backoff_progression_and_circuit_pause() -> None:
         RateLimiter(poll_interval_min_sec=10.0, poll_interval_max_sec=301.0)
     with pytest.raises(ValueError):
         RateLimiter(poll_interval_min_sec=20.0, poll_interval_max_sec=10.0)
+    with pytest.raises(ValueError):
+        limiter.update_intervals(10.0, 10**400)
+    with pytest.raises(ValueError):
+        RateLimiter(min_request_gap_sec=10**400)
+
+
+class _SignalingCancelEvent(asyncio.Event):
+    """Test Event whose wait() pauses inside cancellation cleanup for deterministic races."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cleanup_started = asyncio.Event()
+        self.allow_cleanup_finish = asyncio.Event()
+
+    async def wait(self) -> Literal[True]:
+        try:
+            return await super().wait()
+        except asyncio.CancelledError:
+            self.cleanup_started.set()
+            await self.allow_cleanup_finish.wait()
+            raise
+
+
+async def test_preflight_rejects_403_404_429_as_not_ready_with_actionable_guidance(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    cfg = AppConfig(data_dir=tmp_data_dir, mock=False, base_url="https://xk.ynu.edu.cn")
+
+    # 302 redirect is still considered ready_for_login (200 <= status < 400)
+    transport_302 = httpx.MockTransport(
+        lambda req: httpx.Response(302, headers={"Location": "/login"}, request=req)
+    )
+    async with YnuApiClient.from_config(cfg, transport=transport_302) as client:
+        report_302 = await run_preflight(cfg, client)
+    assert report_302.reachable is True
+    assert report_302.http_status == 302
+    assert report_302.ready_for_login is True
+    assert report_302.detail == "OK (HTTP 302)"
+
+    # 403 -> reachable=True, ready_for_login=False, campus-network/VPN/WAF guidance
+    transport_403 = httpx.MockTransport(
+        lambda req: httpx.Response(403, text="Forbidden", request=req)
+    )
+    async with YnuApiClient.from_config(cfg, transport=transport_403) as client:
+        report_403 = await run_preflight(cfg, client)
+    assert report_403.reachable is True
+    assert report_403.http_status == 403
+    assert report_403.ready_for_login is False
+    assert "403" in report_403.detail
+    assert "校园网" in report_403.detail or "VPN" in report_403.detail
+    warnings_403 = "\n".join(report_403.warnings)
+    assert "403" in warnings_403
+    assert "WAF" in warnings_403
+    assert "VPN" in warnings_403 or "校园网" in warnings_403
+
+    # 404 -> reachable=True, ready_for_login=False, wrong base_url guidance
+    transport_404 = httpx.MockTransport(
+        lambda req: httpx.Response(404, text="Not Found", request=req)
+    )
+    async with YnuApiClient.from_config(cfg, transport=transport_404) as client:
+        report_404 = await run_preflight(cfg, client)
+    assert report_404.reachable is True
+    assert report_404.http_status == 404
+    assert report_404.ready_for_login is False
+    assert "404" in report_404.detail
+    assert "base_url" in report_404.detail
+    warnings_404 = "\n".join(report_404.warnings)
+    assert "404" in warnings_404
+    assert "base_url" in warnings_404
+
+    # 429 -> reachable=True, ready_for_login=False, rate-limit/WAF guidance
+    transport_429 = httpx.MockTransport(
+        lambda req: httpx.Response(429, text="Too Many Requests", request=req)
+    )
+    async with YnuApiClient.from_config(cfg, transport=transport_429) as client:
+        report_429 = await run_preflight(cfg, client)
+    assert report_429.reachable is True
+    assert report_429.http_status == 429
+    assert report_429.ready_for_login is False
+    assert "429" in report_429.detail
+    assert "限流" in report_429.detail or "WAF" in report_429.detail
+    warnings_429 = "\n".join(report_429.warnings)
+    assert "429" in warnings_429
+    assert "WAF" in warnings_429
+    assert "限流" in warnings_429 or "频繁" in warnings_429
+
+
+async def test_rate_limiter_cancel_event_with_advance_first_sleeper_and_cleanup_cancellation() -> (
+    None
+):
+    # Part 1: Two queued waiters BOTH passing cancel_event under advance-before-yield sleeper
+    # must still observe timestamps >= 2.0s apart.
+    now = 200.0
+    sleep_calls: list[float] = []
+
+    async def advance_first_sleeper(delay: float) -> None:
+        nonlocal now
+        sleep_calls.append(delay)
+        now += delay
+        await asyncio.sleep(0)
+
+    limiter = RateLimiter(
+        min_request_gap_sec=2.0,
+        clock=lambda: now,
+        sleeper=advance_first_sleeper,
+    )
+    grants: list[tuple[str, float]] = []
+    await limiter.acquire("monitor")
+    grants.append(("first", now))
+
+    ev1 = asyncio.Event()
+    ev2 = asyncio.Event()
+
+    async def _worker(label: str, ev: asyncio.Event) -> None:
+        await limiter.acquire("monitor", cancel_event=ev)
+        grants.append((label, now))
+
+    t1 = asyncio.create_task(_worker("w1", ev1))
+    t2 = asyncio.create_task(_worker("w2", ev2))
+    await asyncio.gather(t1, t2)
+
+    assert [label for label, _ in grants] == ["first", "w1", "w2"]
+    for prev_ts, curr_ts in itertools.pairwise([ts for _, ts in grants]):
+        assert curr_ts - prev_ts >= 2.0
+    assert sleep_calls == [2.0, 2.0]
+
+    # Part 2: If cancel_event fires during cancel_task cleanup, the waiter raises CancelledError
+    # without mutating _last_grant_at and the next queued waiter acquires with ZERO wasted sleep!
+    race_now = 300.0
+    race_sleeps: list[float] = []
+
+    async def race_sleeper(delay: float) -> None:
+        nonlocal race_now
+        race_sleeps.append(delay)
+        race_now += delay
+        await asyncio.sleep(0)
+
+    race_limiter = RateLimiter(
+        min_request_gap_sec=2.0,
+        clock=lambda: race_now,
+        sleeper=race_sleeper,
+    )
+    await race_limiter.acquire("monitor")  # t = 300.0
+
+    sig_ev = _SignalingCancelEvent()
+    w1_task = asyncio.create_task(race_limiter.acquire("interactive", cancel_event=sig_ev))
+    w2_task = asyncio.create_task(race_limiter.acquire("monitor"))
+
+    # Wait until w1's future resolved and w1 is cleaning up cancel_task
+    await asyncio.wait_for(sig_ev.cleanup_started.wait(), timeout=1.0)
+    assert race_sleeps == [2.0]
+    assert race_now == 302.0
+
+    # Set cancel_event during cleanup, then allow cleanup to finish
+    sig_ev.set()
+    sig_ev.allow_cleanup_finish.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(w1_task, timeout=1.0)
+
+    # w2 must acquire immediately at t = 302.0 with NO extra 2.0s sleep!
+    await asyncio.wait_for(w2_task, timeout=1.0)
+    assert race_now == 302.0
+    assert race_sleeps == [2.0]
+
+
+async def test_rate_limiter_external_cancel_during_cancel_task_cleanup() -> None:
+    now = 400.0
+    sleep_calls: list[float] = []
+
+    async def fast_sleeper(delay: float) -> None:
+        nonlocal now
+        sleep_calls.append(delay)
+        now += delay
+        await asyncio.sleep(0)
+
+    limiter = RateLimiter(
+        min_request_gap_sec=2.0,
+        clock=lambda: now,
+        sleeper=fast_sleeper,
+    )
+    await limiter.acquire("monitor")  # t = 400.0
+
+    sig_ev = _SignalingCancelEvent()
+    outer = asyncio.create_task(limiter.acquire("monitor", cancel_event=sig_ev))
+
+    # Wait until waiter.future resolved and outer is suspended inside `await cancel_task`
+    await asyncio.wait_for(sig_ev.cleanup_started.wait(), timeout=1.0)
+    assert now == 402.0
+    assert sleep_calls == [2.0]
+
+    # Externally cancel the outer task while it is awaiting cancel_task cleanup
+    outer.cancel()
+    sig_ev.allow_cleanup_finish.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(outer, timeout=1.0)
+
+    # _last_grant_at must still be 400.0 (NOT mutated to 402.0), so a new acquire at t=402.0
+    # succeeds immediately without invoking the sleeper!
+    await asyncio.wait_for(limiter.acquire("interactive"), timeout=1.0)
+    assert now == 402.0
+    assert sleep_calls == [2.0]
+
+
+async def test_rate_limiter_mid_cooldown_interactive_preemption() -> None:
+    now = 500.0
+    first_sleep_entered = asyncio.Event()
+    first_sleep_gate = asyncio.Event()
+    sleep_count = 0
+
+    async def gated_first_sleeper(delay: float) -> None:
+        nonlocal now, sleep_count
+        sleep_count += 1
+        if sleep_count == 1:
+            first_sleep_entered.set()
+            await first_sleep_gate.wait()
+        else:
+            await asyncio.sleep(0)
+        now += delay
+
+    limiter = RateLimiter(
+        min_request_gap_sec=2.0,
+        clock=lambda: now,
+        sleeper=gated_first_sleeper,
+    )
+    grants: list[tuple[str, float]] = []
+
+    await limiter.acquire("monitor")  # t = 500.0
+    grants.append(("initial", now))
+
+    async def _run(label: str, priority: Literal["interactive", "monitor"]) -> None:
+        await limiter.acquire(priority)
+        grants.append((label, now))
+
+    # Enqueue ONLY monitor first and wait until _drain_queue is genuinely inside the sleeper
+    monitor_task = asyncio.create_task(_run("monitor", "monitor"))
+    await asyncio.wait_for(first_sleep_entered.wait(), timeout=1.0)
+
+    # Now enqueue interactive mid-cooldown and release the sleeper gate
+    interactive_task = asyncio.create_task(_run("interactive", "interactive"))
+    await asyncio.sleep(0)
+    first_sleep_gate.set()
+
+    await asyncio.wait_for(asyncio.gather(monitor_task, interactive_task), timeout=1.0)
+
+    assert grants == [("initial", 500.0), ("interactive", 502.0), ("monitor", 504.0)]
+
+
+async def test_rate_limiter_propagates_sleeper_exception_and_skips_dead_waiters() -> None:
+    now = 600.0
+    sleeper_entered = asyncio.Event()
+    fail_gate = asyncio.Event()
+
+    async def failing_sleeper(_delay: float) -> None:
+        sleeper_entered.set()
+        await fail_gate.wait()
+        raise RuntimeError("sleeper failed")
+
+    limiter = RateLimiter(
+        min_request_gap_sec=2.0,
+        clock=lambda: now,
+        sleeper=failing_sleeper,
+    )
+    await limiter.acquire("monitor")  # t = 600.0
+
+    cancel_ev = asyncio.Event()
+    dead_waiter = asyncio.create_task(limiter.acquire("monitor", cancel_event=cancel_ev))
+    live_interactive = asyncio.create_task(limiter.acquire("interactive"))
+    live_monitor = asyncio.create_task(limiter.acquire("monitor"))
+
+    await asyncio.wait_for(sleeper_entered.wait(), timeout=1.0)
+    # Mark one waiter dead before the sleeper raises so fan-out must skip it cleanly
+    cancel_ev.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(dead_waiter, timeout=1.0)
+
+    fail_gate.set()
+    with pytest.raises(RuntimeError, match="sleeper failed"):
+        await asyncio.wait_for(live_interactive, timeout=1.0)
+    with pytest.raises(RuntimeError, match="sleeper failed"):
+        await asyncio.wait_for(live_monitor, timeout=1.0)
