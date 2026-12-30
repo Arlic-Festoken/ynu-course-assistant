@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -11,6 +12,15 @@ from ynu_course_assistant.storage.session_store import SessionStore
 
 
 @pytest.fixture
+def clean_ynu_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Isolate config tests from shell YNU_ASSIST_* env vars and local .env files."""
+    for key in list(os.environ):
+        if key.startswith("YNU_ASSIST_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture
 def tmp_data_dir(tmp_path: Path) -> Path:
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -18,7 +28,7 @@ def tmp_data_dir(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def app_config(tmp_data_dir: Path) -> AppConfig:
+def app_config(clean_ynu_env: None, tmp_data_dir: Path) -> AppConfig:
     return AppConfig(data_dir=tmp_data_dir, mock=True)
 
 

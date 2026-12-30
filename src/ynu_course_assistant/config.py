@@ -35,8 +35,15 @@ class AppConfig(BaseSettings):
     def _validate_base_url(cls, value: str) -> str:
         cleaned = value.strip().rstrip("/")
         parsed = urlparse(cleaned)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError("base_url must be a valid http:// or https:// URL with host")
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                "base_url must be a valid http:// or https:// URL with host and no query/fragment"
+            )
         return cleaned
 
     @field_validator("host")

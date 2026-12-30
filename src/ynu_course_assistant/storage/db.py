@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -12,6 +13,8 @@ from typing import Any
 
 from pydantic import BaseModel
 
+_SENSITIVE_KEY_SUBSTRINGS = ("password", "passwd", "pwd", "passphrase")
+
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
@@ -19,7 +22,7 @@ def _utc_now_iso() -> str:
 
 def _is_sensitive_key(key: str) -> bool:
     lowered = key.lower()
-    return lowered == "pwd" or "password" in lowered or "passwd" in lowered
+    return any(token in lowered for token in _SENSITIVE_KEY_SUBSTRINGS)
 
 
 def _redact_sensitive(value: Any) -> Any:
@@ -28,7 +31,7 @@ def _redact_sensitive(value: Any) -> Any:
             str(k): "[REDACTED]" if _is_sensitive_key(str(k)) else _redact_sensitive(v)
             for k, v in value.items()
         }
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_redact_sensitive(item) for item in value]
     return value
 
@@ -107,7 +110,7 @@ class StateDB:
             self.db_path.with_name(f"{self.db_path.name}-shm"),
         )
         for path in candidates:
-            if path.exists():
+            with contextlib.suppress(FileNotFoundError):
                 os.chmod(path, 0o600)
 
     def _connect(self) -> sqlite3.Connection:
@@ -249,76 +252,76 @@ class StateDB:
         initial_confirmed_at = now if status == WatchStatus.CONFIRMED else None
         with self._lock:
             conn = self._connect()
-            conn.execute(
-                """
-                INSERT INTO watch_items (
-                    batch_code,
-                    teaching_class_id,
-                    course_number,
-                    course_name,
-                    teacher_name,
-                    course_type_code,
-                    teaching_place,
-                    credit,
-                    conflict_group_id,
-                    status,
-                    last_remain,
-                    last_capacity,
-                    last_checked_at,
-                    last_message,
-                    created_at,
-                    confirmed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
-                ON CONFLICT(batch_code, teaching_class_id) DO UPDATE SET
-                    course_number = excluded.course_number,
-                    course_name = excluded.course_name,
-                    teacher_name = excluded.teacher_name,
-                    course_type_code = excluded.course_type_code,
-                    teaching_place = excluded.teaching_place,
-                    credit = excluded.credit,
-                    conflict_group_id = excluded.conflict_group_id,
-                    status = CASE
-                        WHEN watch_items.status = 'REMOVED' THEN excluded.status
-                        ELSE watch_items.status
-                    END,
-                    last_remain = COALESCE(excluded.last_remain, watch_items.last_remain),
-                    last_capacity = COALESCE(excluded.last_capacity, watch_items.last_capacity),
-                    last_message = CASE
-                        WHEN watch_items.status = 'REMOVED' THEN excluded.last_message
-                        WHEN excluded.last_message != '' THEN excluded.last_message
-                        ELSE watch_items.last_message
-                    END,
-                    confirmed_at = CASE
-                        WHEN watch_items.status = 'REMOVED' THEN excluded.confirmed_at
-                        ELSE watch_items.confirmed_at
-                    END
-                """,
-                (
-                    batch_code,
-                    teaching_class_id,
-                    course_number,
-                    course_name,
-                    teacher_name,
-                    course_type_code,
-                    teaching_place,
-                    credit,
-                    conflict_group_id,
-                    status.value,
-                    last_remain,
-                    last_capacity,
-                    last_message,
-                    now,
-                    initial_confirmed_at,
-                ),
-            )
-            row = conn.execute(
-                """
-                SELECT * FROM watch_items
-                WHERE batch_code = ? AND teaching_class_id = ?
-                """,
-                (batch_code, teaching_class_id),
-            ).fetchone()
-            conn.commit()
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO watch_items (
+                        batch_code,
+                        teaching_class_id,
+                        course_number,
+                        course_name,
+                        teacher_name,
+                        course_type_code,
+                        teaching_place,
+                        credit,
+                        conflict_group_id,
+                        status,
+                        last_remain,
+                        last_capacity,
+                        last_checked_at,
+                        last_message,
+                        created_at,
+                        confirmed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                    ON CONFLICT(batch_code, teaching_class_id) DO UPDATE SET
+                        course_number = excluded.course_number,
+                        course_name = excluded.course_name,
+                        teacher_name = excluded.teacher_name,
+                        course_type_code = excluded.course_type_code,
+                        teaching_place = excluded.teaching_place,
+                        credit = excluded.credit,
+                        conflict_group_id = excluded.conflict_group_id,
+                        status = CASE
+                            WHEN watch_items.status = 'REMOVED' THEN excluded.status
+                            ELSE watch_items.status
+                        END,
+                        last_remain = COALESCE(excluded.last_remain, watch_items.last_remain),
+                        last_capacity = COALESCE(excluded.last_capacity, watch_items.last_capacity),
+                        last_message = CASE
+                            WHEN watch_items.status = 'REMOVED' THEN excluded.last_message
+                            WHEN excluded.last_message != '' THEN excluded.last_message
+                            ELSE watch_items.last_message
+                        END,
+                        confirmed_at = CASE
+                            WHEN watch_items.status = 'REMOVED' THEN excluded.confirmed_at
+                            ELSE watch_items.confirmed_at
+                        END
+                    """,
+                    (
+                        batch_code,
+                        teaching_class_id,
+                        course_number,
+                        course_name,
+                        teacher_name,
+                        course_type_code,
+                        teaching_place,
+                        credit,
+                        conflict_group_id,
+                        status.value,
+                        last_remain,
+                        last_capacity,
+                        last_message,
+                        now,
+                        initial_confirmed_at,
+                    ),
+                )
+                row = conn.execute(
+                    """
+                    SELECT * FROM watch_items
+                    WHERE batch_code = ? AND teaching_class_id = ?
+                    """,
+                    (batch_code, teaching_class_id),
+                ).fetchone()
             assert row is not None
             return self._row_to_watch_item(row)
 
@@ -355,72 +358,72 @@ class StateDB:
         now = _utc_now_iso()
         with self._lock:
             conn = self._connect()
-            if confirmed_at is not None:
-                conn.execute(
-                    """
-                    UPDATE watch_items
-                    SET status = ?,
-                        last_message = ?,
-                        last_remain = COALESCE(?, last_remain),
-                        last_capacity = COALESCE(?, last_capacity),
-                        last_checked_at = ?,
-                        confirmed_at = ?
-                    WHERE id = ?
-                    """,
-                    (status.value, message, remain, capacity, now, confirmed_at, item_id),
-                )
-            elif status == WatchStatus.CONFIRMED:
-                conn.execute(
-                    """
-                    UPDATE watch_items
-                    SET status = ?,
-                        last_message = ?,
-                        last_remain = COALESCE(?, last_remain),
-                        last_capacity = COALESCE(?, last_capacity),
-                        last_checked_at = ?,
-                        confirmed_at = COALESCE(confirmed_at, ?)
-                    WHERE id = ?
-                    """,
-                    (status.value, message, remain, capacity, now, now, item_id),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE watch_items
-                    SET status = ?,
-                        last_message = ?,
-                        last_remain = COALESCE(?, last_remain),
-                        last_capacity = COALESCE(?, last_capacity),
-                        last_checked_at = ?
-                    WHERE id = ?
-                    """,
-                    (status.value, message, remain, capacity, now, item_id),
-                )
-            conn.commit()
+            with conn:
+                if confirmed_at is not None:
+                    conn.execute(
+                        """
+                        UPDATE watch_items
+                        SET status = ?,
+                            last_message = ?,
+                            last_remain = COALESCE(?, last_remain),
+                            last_capacity = COALESCE(?, last_capacity),
+                            last_checked_at = ?,
+                            confirmed_at = ?
+                        WHERE id = ?
+                        """,
+                        (status.value, message, remain, capacity, now, confirmed_at, item_id),
+                    )
+                elif status == WatchStatus.CONFIRMED:
+                    conn.execute(
+                        """
+                        UPDATE watch_items
+                        SET status = ?,
+                            last_message = ?,
+                            last_remain = COALESCE(?, last_remain),
+                            last_capacity = COALESCE(?, last_capacity),
+                            last_checked_at = ?,
+                            confirmed_at = COALESCE(confirmed_at, ?)
+                        WHERE id = ?
+                        """,
+                        (status.value, message, remain, capacity, now, now, item_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE watch_items
+                        SET status = ?,
+                            last_message = ?,
+                            last_remain = COALESCE(?, last_remain),
+                            last_capacity = COALESCE(?, last_capacity),
+                            last_checked_at = ?
+                        WHERE id = ?
+                        """,
+                        (status.value, message, remain, capacity, now, item_id),
+                    )
 
     def mark_batch_mismatch(self, active_batch_code: str) -> int:
         now = _utc_now_iso()
         msg = f"Batch mismatch: active batch is {active_batch_code}"
         with self._lock:
             conn = self._connect()
-            cursor = conn.execute(
-                """
-                UPDATE watch_items
-                SET status = ?,
-                    last_checked_at = ?,
-                    last_message = ?
-                WHERE status = ?
-                  AND batch_code != ?
-                """,
-                (
-                    WatchStatus.STALE_BATCH.value,
-                    now,
-                    msg,
-                    WatchStatus.WATCHING.value,
-                    active_batch_code,
-                ),
-            )
-            conn.commit()
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE watch_items
+                    SET status = ?,
+                        last_checked_at = ?,
+                        last_message = ?
+                    WHERE status = ?
+                      AND batch_code != ?
+                    """,
+                    (
+                        WatchStatus.STALE_BATCH.value,
+                        now,
+                        msg,
+                        WatchStatus.WATCHING.value,
+                        active_batch_code,
+                    ),
+                )
             return int(cursor.rowcount)
 
     def retire_conflict_group(self, conflict_group_id: str, winner_item_id: int) -> list[int]:
@@ -430,32 +433,32 @@ class StateDB:
         msg = f"Retired by conflict group {conflict_group_id} (winner #{winner_item_id})"
         with self._lock:
             conn = self._connect()
-            rows = conn.execute(
-                """
-                SELECT id FROM watch_items
-                WHERE conflict_group_id = ?
-                  AND id != ?
-                  AND status = ?
-                ORDER BY id ASC
-                """,
-                (conflict_group_id, winner_item_id, WatchStatus.WATCHING.value),
-            ).fetchall()
-            retired_ids = [int(row["id"]) for row in rows]
-            if not retired_ids:
-                return []
+            with conn:
+                rows = conn.execute(
+                    """
+                    SELECT id FROM watch_items
+                    WHERE conflict_group_id = ?
+                      AND id != ?
+                      AND status = ?
+                    ORDER BY id ASC
+                    """,
+                    (conflict_group_id, winner_item_id, WatchStatus.WATCHING.value),
+                ).fetchall()
+                retired_ids = [int(row["id"]) for row in rows]
+                if not retired_ids:
+                    return []
 
-            placeholders = ",".join("?" for _ in retired_ids)
-            conn.execute(
-                f"""
-                UPDATE watch_items
-                SET status = ?,
-                    last_checked_at = ?,
-                    last_message = ?
-                WHERE id IN ({placeholders})
-                """,
-                [WatchStatus.RETIRED_BY_CONFLICT.value, now, msg, *retired_ids],
-            )
-            conn.commit()
+                placeholders = ",".join("?" for _ in retired_ids)
+                conn.execute(
+                    f"""
+                    UPDATE watch_items
+                    SET status = ?,
+                        last_checked_at = ?,
+                        last_message = ?
+                    WHERE id IN ({placeholders})
+                    """,
+                    [WatchStatus.RETIRED_BY_CONFLICT.value, now, msg, *retired_ids],
+                )
             return retired_ids
 
     def append_log(
@@ -469,18 +472,18 @@ class StateDB:
         now = _utc_now_iso()
         normalized_level = level.strip().upper() or "INFO"
         safe_details = _redact_sensitive(details) if details is not None else {}
-        details_json = json.dumps(safe_details, ensure_ascii=False, sort_keys=True)
+        details_json = json.dumps(safe_details, ensure_ascii=False, sort_keys=True, default=str)
         with self._lock:
             conn = self._connect()
-            cursor = conn.execute(
-                """
-                INSERT INTO audit_logs (
-                    ts, level, event_type, teaching_class_id, message, details_json
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (now, normalized_level, event_type, teaching_class_id, message, details_json),
-            )
-            conn.commit()
+            with conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO audit_logs (
+                        ts, level, event_type, teaching_class_id, message, details_json
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (now, normalized_level, event_type, teaching_class_id, message, details_json),
+                )
             row_id = cursor.lastrowid
             assert row_id is not None
             return AuditLogRecord(
@@ -523,25 +526,25 @@ class StateDB:
         deleted = 0
         with self._lock:
             conn = self._connect()
-            if max_days >= 0:
-                cutoff = (datetime.now(UTC) - timedelta(days=max_days)).isoformat()
-                cur_age = conn.execute("DELETE FROM audit_logs WHERE ts < ?", (cutoff,))
-                deleted += int(cur_age.rowcount)
+            with conn:
+                if max_days >= 0:
+                    cutoff = (datetime.now(UTC) - timedelta(days=max_days)).isoformat()
+                    cur_age = conn.execute("DELETE FROM audit_logs WHERE ts < ?", (cutoff,))
+                    deleted += int(cur_age.rowcount)
 
-            if max_rows <= 0:
-                cur_rows = conn.execute("DELETE FROM audit_logs")
-            else:
-                cur_rows = conn.execute(
-                    """
-                    DELETE FROM audit_logs
-                    WHERE id NOT IN (
-                        SELECT id FROM audit_logs ORDER BY id DESC LIMIT ?
+                if max_rows <= 0:
+                    cur_rows = conn.execute("DELETE FROM audit_logs")
+                else:
+                    cur_rows = conn.execute(
+                        """
+                        DELETE FROM audit_logs
+                        WHERE id NOT IN (
+                            SELECT id FROM audit_logs ORDER BY id DESC LIMIT ?
+                        )
+                        """,
+                        (max_rows,),
                     )
-                    """,
-                    (max_rows,),
-                )
-            deleted += int(cur_rows.rowcount)
-            conn.commit()
+                deleted += int(cur_rows.rowcount)
         return deleted
 
     def get_pref(self, key: str, default: str | None = None) -> str | None:
@@ -554,20 +557,22 @@ class StateDB:
             return str(row["value"]) if row is not None else default
 
     def set_pref(self, key: str, value: str) -> None:
+        if _is_sensitive_key(key):
+            raise ValueError(f"Refusing to persist sensitive preference key: {key!r}")
         now = _utc_now_iso()
         with self._lock:
             conn = self._connect()
-            conn.execute(
-                """
-                INSERT INTO app_preferences (key, value, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
-                    value = excluded.value,
-                    updated_at = excluded.updated_at
-                """,
-                (key, value, now),
-            )
-            conn.commit()
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO app_preferences (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, value, now),
+                )
 
     def close(self) -> None:
         with self._lock:

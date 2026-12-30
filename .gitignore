@@ -3,7 +3,7 @@ data/
 *.db
 *.db-shm
 *.db-wal
-*.db*
+*.db-journal
 session.json
 logs/
 

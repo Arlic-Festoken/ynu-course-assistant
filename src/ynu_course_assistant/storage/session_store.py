@@ -48,16 +48,14 @@ class SessionStore:
                 delete=False,
             ) as tmp_file:
                 tmp_path = Path(tmp_file.name)
-                if os.name == "posix":
+                if hasattr(os, "fchmod"):
+                    os.fchmod(tmp_file.fileno(), 0o600)
+                elif os.name == "posix":
                     os.chmod(tmp_path, 0o600)
                 tmp_file.write(payload)
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
-            if os.name == "posix":
-                os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, self.path)
-            if os.name == "posix":
-                os.chmod(self.path, 0o600)
         except Exception:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)

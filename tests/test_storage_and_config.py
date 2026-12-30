@@ -15,8 +15,8 @@ from ynu_course_assistant.storage.db import StateDB, WatchStatus
 from ynu_course_assistant.storage.session_store import SessionStore, StoredSession
 
 
-def test_config_enforces_safe_rate_bounds(tmp_path: Path) -> None:
-    # Valid defaults pass
+def test_config_enforces_safe_rate_bounds(clean_ynu_env: None, tmp_path: Path) -> None:
+    # Valid defaults pass (isolated from .env and shell env)
     cfg = AppConfig(data_dir=tmp_path / "data")
     assert cfg.poll_interval_min_sec == 10.0
     assert cfg.poll_interval_max_sec == 18.0
@@ -85,12 +85,50 @@ def test_config_enforces_safe_rate_bounds(tmp_path: Path) -> None:
     with pytest.raises(ValidationError):
         AppConfig(data_dir=tmp_path / "data", min_request_gap_sec=1.9)
 
-    # Trailing slash normalized & invalid scheme rejected
-    trimmed = AppConfig(data_dir=tmp_path / "data", base_url="https://xk.ynu.edu.cn/")
+    # Trailing slash normalized; invalid scheme, missing host, query, and fragment rejected
+    trimmed = AppConfig(
+        data_dir=tmp_path / "data",
+        base_url="https://xk.ynu.edu.cn/",
+    )
     assert trimmed.base_url == "https://xk.ynu.edu.cn"
 
+    for bad_url in (
+        "ftp://xk.ynu.edu.cn",
+        "https://:8080",
+        "https://xk.ynu.edu.cn?a=1",
+        "https://xk.ynu.edu.cn#frag",
+    ):
+        with pytest.raises(ValidationError):
+            AppConfig(data_dir=tmp_path / "data", base_url=bad_url)
+
+
+def test_config_loads_and_validates_env_vars(
+    clean_ynu_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("YNU_ASSIST_BASE_URL", "https://xk.example.edu.cn/")
+    monkeypatch.setenv("YNU_ASSIST_PORT", "9001")
+    monkeypatch.setenv("YNU_ASSIST_LAN_READONLY", "true")
+    monkeypatch.setenv("YNU_ASSIST_POLL_INTERVAL_MIN_SEC", "12.5")
+    monkeypatch.setenv("YNU_ASSIST_POLL_INTERVAL_MAX_SEC", "25.0")
+    monkeypatch.setenv("YNU_ASSIST_MIN_REQUEST_GAP_SEC", "3.0")
+    monkeypatch.setenv("YNU_ASSIST_DATA_DIR", str(tmp_path / "env-data"))
+
+    cfg = AppConfig()
+    assert cfg.base_url == "https://xk.example.edu.cn"
+    assert cfg.port == 9001
+    assert cfg.lan_readonly is True
+    assert cfg.lan is True
+    assert cfg.poll_interval_min_sec == 12.5
+    assert cfg.poll_interval_max_sec == 25.0
+    assert cfg.min_request_gap_sec == 3.0
+    assert cfg.data_dir == tmp_path / "env-data"
+
+    # Invalid rate bound via env var is still rejected
+    monkeypatch.setenv("YNU_ASSIST_MIN_REQUEST_GAP_SEC", "1.0")
     with pytest.raises(ValidationError):
-        AppConfig(data_dir=tmp_path / "data", base_url="ftp://xk.ynu.edu.cn")
+        AppConfig()
 
 
 def test_db_watch_items_batch_mismatch_and_conflict_retirement(tmp_path: Path) -> None:
@@ -232,14 +270,10 @@ def test_db_audit_logs_prune(tmp_path: Path) -> None:
             "SUBMIT",
             "msg 3",
             teaching_class_id="tc-1",
-            details={"code": 500, "password": "must-not-be-stored"},
+            details={"code": 500},
         )
         log4 = db.append_log("INFO", "POLL", "msg 4")
         log5 = db.append_log("ERROR", "AUTH", "msg 5")
-
-        # Verify password redaction in details_json
-        assert "must-not-be-stored" not in log3.details_json
-        assert json.loads(log3.details_json)["password"] == "[REDACTED]"
 
         # Filter by level returns newest first
         errors = db.list_logs(limit=20, level="ERROR")
@@ -276,6 +310,99 @@ def test_db_audit_logs_prune(tmp_path: Path) -> None:
         assert db.get_pref("active_batch") == "2026-fall"
         db.set_pref("active_batch", "2027-spring")
         assert db.get_pref("active_batch") == "2027-spring"
+    finally:
+        db.close()
+
+
+def test_db_no_password_persistence_and_serialization(tmp_path: Path) -> None:
+    db = StateDB(tmp_path / "state.db")
+    db.init_schema()
+    try:
+        sample_path = tmp_path / "artifact.txt"
+        record = db.append_log(
+            "ERROR",
+            "LOGIN",
+            "login failed",
+            details={
+                "password": "must-not-be-stored",
+                "login_pwd": "secret-login-pwd",
+                "user_pwd": "secret-user-pwd",
+                "args": ({"stu_pwd": "secret-tuple-pwd", "passphrase": "secret-phrase"},),
+                "path": sample_path,
+            },
+        )
+        for secret in (
+            "must-not-be-stored",
+            "secret-login-pwd",
+            "secret-user-pwd",
+            "secret-tuple-pwd",
+            "secret-phrase",
+        ):
+            assert secret not in record.details_json
+
+        parsed_details = json.loads(record.details_json)
+        assert parsed_details["password"] == "[REDACTED]"
+        assert parsed_details["login_pwd"] == "[REDACTED]"
+        assert parsed_details["user_pwd"] == "[REDACTED]"
+        assert parsed_details["args"] == [
+            {"stu_pwd": "[REDACTED]", "passphrase": "[REDACTED]"}
+        ]
+        assert parsed_details["path"] == str(sample_path)
+
+        for bad_key in ("password", "login_pwd", "user_passwd", "account_passphrase"):
+            with pytest.raises(ValueError):
+                db.set_pref(bad_key, "plain-secret")
+            assert db.get_pref(bad_key) is None
+    finally:
+        db.close()
+
+
+def test_db_rolls_back_failed_write_transactions(tmp_path: Path) -> None:
+    db = StateDB(tmp_path / "state.db")
+    db.init_schema()
+    try:
+        conn = db._connect()
+        old_ts = (datetime.now(UTC) - timedelta(days=10)).isoformat()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO audit_logs (
+                    ts, level, event_type, teaching_class_id, message, details_json
+                )
+                VALUES (?, 'INFO', 'OLD', NULL, 'ancient', '{}')
+                """,
+                (old_ts,),
+            )
+        log_a = db.append_log("INFO", "KEEP", "row a")
+        log_b = db.append_log("INFO", "KEEP", "row b")
+
+        # Abort on the second DELETE in prune_logs (row-cap deletion of log_a)
+        # while allowing the first DELETE (age-based deletion of OLD) to run.
+        with conn:
+            conn.execute(
+                f"""
+                CREATE TRIGGER abort_second_delete
+                BEFORE DELETE ON audit_logs
+                WHEN OLD.id = {log_a.id}
+                BEGIN
+                    SELECT RAISE(ABORT, 'forced multi-statement failure');
+                END;
+                """
+            )
+
+        with pytest.raises(sqlite3.IntegrityError, match="forced multi-statement failure"):
+            db.prune_logs(max_rows=1, max_days=7)
+
+        # Entire multi-statement transaction rolled back: OLD row still exists
+        assert conn.in_transaction is False
+        rows = db.list_logs(limit=10)
+        assert len(rows) == 3
+        assert any(row.event_type == "OLD" for row in rows)
+        assert {log_a.id, log_b.id}.issubset({row.id for row in rows})
+
+        # Connection remains clean for subsequent writes
+        db.set_pref("healthy_key", "ok")
+        assert db.get_pref("healthy_key") == "ok"
     finally:
         db.close()
 
@@ -348,4 +475,3 @@ def test_conftest_fixtures_work(
     loaded = session_store.load()
     assert loaded is not None
     assert loaded.student_code == "20231000002"
-
