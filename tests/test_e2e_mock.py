@@ -581,6 +581,18 @@ async def test_e2e_portal_closed_maintenance_recovery_crash_self_heal_and_window
             'id="mock-crash-btn"',
             'id="mock-window-btn"',
             'id="login-retry-restore-btn"',
+            'id="mode-switch-bar"',
+            'id="mode-real-btn"',
+            'id="mode-mock-btn"',
+            'id="pf-keep-awake-toggle-btn"',
+            'id="pf-device-access-btn"',
+            'id="pf-shutdown-btn"',
+            'id="wb-keep-awake-btn"',
+            'id="wb-mode-switch-btn"',
+            'id="wb-shutdown-btn"',
+            'id="device-access-dialog"',
+            'id="shutdown-dialog"',
+            'id="server-shutdown-banner"',
         ):
             assert required_id in html
         assert "style=" not in html

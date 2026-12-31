@@ -26,6 +26,12 @@
     <button type="button" id="banner-relogin-btn" class="btn btn-sm btn-danger-solid">立即重新登录</button>
   </div>
 
+  <!-- Global Shutdown banner (shown after safe Web UI shutdown) -->
+  <div id="server-shutdown-banner" class="global-banner banner-info" role="status" hidden>
+    <span class="banner-badge">已安全关闭</span>
+    <span>选课助手本地服务已安全退出，后台监控与防休眠已释放。现在可以直接关闭此浏览器标签页。</span>
+  </div>
+
   <!-- Toast / Live notifications -->
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
 
@@ -43,9 +49,52 @@
           </div>
           <div class="stage-header-actions">
             <span id="preflight-mode-badge" class="pill pill-slate">检测中…</span>
+            <button type="button" id="pf-device-access-btn" class="btn btn-ghost btn-sm">手机查看</button>
             <button type="button" id="preflight-recheck-btn" class="btn btn-secondary btn-sm">重新检测</button>
+            <button type="button" id="pf-shutdown-btn" class="btn btn-ghost btn-sm btn-danger-text" hidden>关闭助手</button>
           </div>
         </header>
+
+        <!-- Friendly 3-step onboarding strip -->
+        <ol class="onboarding-steps" aria-label="使用流程三步引导">
+          <li class="onboarding-step is-current">
+            <span class="step-num" aria-hidden="true">1</span>
+            <div>
+              <strong>环境体检与自动防休眠</strong>
+              <span>无需懂终端命令，打开网页即可使用</span>
+            </div>
+          </li>
+          <li class="onboarding-step">
+            <span class="step-num" aria-hidden="true">2</span>
+            <div>
+              <strong>人工验证码登录教务</strong>
+              <span>密码不落盘，支持会话断线快速续期</span>
+            </div>
+          </li>
+          <li class="onboarding-step">
+            <span class="step-num" aria-hidden="true">3</span>
+            <div>
+              <strong>加入待抢 · 安心等捡漏</strong>
+              <span>定时待机开抢，网站崩溃自动低频重连</span>
+            </div>
+          </li>
+        </ol>
+
+        <!-- Zero-terminal Live Mode Switcher (Loopback only) -->
+        <div id="mode-switch-bar" class="mode-switch-bar" role="region" aria-label="运行模式切换" hidden>
+          <div class="mode-switch-copy">
+            <strong>选择运行模式（无需重启，随时切换）</strong>
+            <span class="helper-text">没连校园网或首次使用？先点右侧「离线模拟体验」，30 秒上手全部功能。</span>
+          </div>
+          <div class="mode-switch-group" role="group" aria-label="切换真实或模拟模式">
+            <button type="button" id="mode-real-btn" class="mode-choice-btn" aria-pressed="true">
+              真实教务模式
+            </button>
+            <button type="button" id="mode-mock-btn" class="mode-choice-btn" aria-pressed="false">
+              离线模拟体验（免校园网）
+            </button>
+          </div>
+        </div>
 
         <div id="preflight-loading" class="inline-notice notice-neutral" role="status">
           正在检测教务选课系统连通性与本机运行环境，请稍候…
@@ -106,11 +155,20 @@
               </div>
             </dl>
             <div class="keep-awake-box">
-              <p class="keep-awake-title">防休眠常亮建议</p>
-              <p id="pf-keep-awake-tip" class="keep-awake-tip"></p>
+              <div class="keep-awake-live-row">
+                <p class="keep-awake-title">内置自动防休眠保护</p>
+                <div class="keep-awake-live-actions">
+                  <span id="pf-keep-awake-auto-pill" class="pill pill-slate">检测中</span>
+                  <button type="button" id="pf-keep-awake-toggle-btn" class="btn btn-secondary btn-xs" hidden>
+                    开启防休眠
+                  </button>
+                </div>
+              </div>
+              <p id="pf-keep-awake-auto-detail" class="keep-awake-tip"></p>
+              <p id="pf-keep-awake-tip" class="helper-text"></p>
               <div id="pf-keep-awake-cmd-row" class="command-copy-row" hidden>
                 <code id="pf-keep-awake-cmd" class="command-code"></code>
-                <button type="button" id="pf-copy-cmd-btn" class="btn btn-secondary btn-sm">一键复制命令</button>
+                <button type="button" id="pf-copy-cmd-btn" class="btn btn-secondary btn-sm">一键复制备用命令</button>
               </div>
             </div>
           </article>
@@ -298,14 +356,25 @@
           <div class="wb-utility-actions">
             <button
               type="button"
+              id="wb-keep-awake-btn"
+              class="btn btn-ghost btn-sm"
+              aria-pressed="false"
+              title="内置防休眠保护，防止电脑锁屏休眠导致后台抢课中断"
+              hidden
+            >防休眠：关</button>
+            <button
+              type="button"
               id="sound-toggle-btn"
               class="btn btn-ghost btn-sm"
               aria-pressed="true"
               title="抢课成功或会话过期时播放提示音"
             >提示音：开</button>
-            <button type="button" id="open-settings-btn" class="btn btn-secondary btn-sm">轮询设置</button>
+            <button type="button" id="wb-device-access-btn" class="btn btn-ghost btn-sm">手机查看</button>
+            <button type="button" id="wb-mode-switch-btn" class="btn btn-ghost btn-sm" hidden>切到模拟体验</button>
+            <button type="button" id="open-settings-btn" class="btn btn-secondary btn-sm">设置</button>
             <button type="button" id="wb-open-preflight-btn" class="btn btn-ghost btn-sm">设备体检</button>
             <button type="button" id="logout-btn" class="btn btn-ghost btn-sm btn-danger-text">退出登录</button>
+            <button type="button" id="wb-shutdown-btn" class="btn btn-ghost btn-sm btn-danger-text" hidden>关闭助手</button>
           </div>
         </div>
 
@@ -907,6 +976,62 @@
         <button type="submit" id="schedule-submit-btn" class="btn btn-primary">启动待机守候</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- ==================== MODAL 6: MULTI-DEVICE / PHONE ACCESS INFO ==================== -->
+  <dialog id="device-access-dialog" closedby="any" aria-labelledby="device-access-title" class="app-dialog">
+    <div class="dialog-header">
+      <h1 id="device-access-title" class="dialog-title">网页访问与手机同步查看</h1>
+      <button type="button" id="device-access-close-x" class="btn btn-ghost btn-xs" aria-label="关闭弹窗">关闭</button>
+    </div>
+    <p class="dialog-desc">
+      选课助手运行在你自己的电脑本地，无需上传账号到任何云端服务器，安全可靠。
+    </p>
+
+    <div class="schedule-meta-box">
+      <div class="kv-row">
+        <span class="muted-text">本机浏览器地址</span>
+        <div class="cell-actions">
+          <code id="device-local-url" class="mono-badge">http://127.0.0.1:8765</code>
+          <button type="button" id="device-copy-local-btn" class="btn btn-secondary btn-xs">复制</button>
+        </div>
+      </div>
+      <div id="device-lan-row" class="kv-row" hidden>
+        <span class="muted-text">同一 Wi-Fi 手机访问地址</span>
+        <div class="cell-actions">
+          <code id="device-lan-url" class="mono-badge">—</code>
+          <button type="button" id="device-copy-lan-btn" class="btn btn-secondary btn-xs">复制</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="device-pin-box" class="pin-display-box" hidden>
+      <span class="muted-text">手机首次打开需输入的一次性 6 位 PIN 码（仅本机可见，重启失效）</span>
+      <strong id="device-lan-pin" class="pin-code-large mono-text">------</strong>
+    </div>
+
+    <div id="device-local-only-tip" class="inline-notice notice-info" hidden>
+      当前处于最安全的<strong>仅本机模式</strong>（其他设备无法访问）。如需用手机在私人 Wi-Fi 或个人热点下实时看进度，请用局域网只读模式启动（<code>--lan-readonly</code>），手机端仅查看进度、不暴露写权限。
+    </div>
+
+    <div class="dialog-actions dialog-actions-split">
+      <button type="button" id="device-access-close-btn" class="btn btn-primary">知道了</button>
+    </div>
+  </dialog>
+
+  <!-- ==================== MODAL 7: SAFE SHUTDOWN CONFIRMATION ==================== -->
+  <dialog id="shutdown-dialog" closedby="any" aria-labelledby="shutdown-title" class="app-dialog">
+    <div class="dialog-header">
+      <h1 id="shutdown-title" class="dialog-title">确认安全关闭选课助手？</h1>
+      <button type="button" id="shutdown-close-x" class="btn btn-ghost btn-xs" aria-label="关闭弹窗">关闭</button>
+    </div>
+    <p class="dialog-desc">
+      关闭后将自动停止后台余量监控、释放系统防休眠保护并优雅退出本地服务（已抢到的课程和待抢清单仍会安全保留，下次双击即可继续）。
+    </p>
+    <div class="dialog-actions dialog-actions-split">
+      <button type="button" id="shutdown-cancel-btn" class="btn btn-secondary">继续运行</button>
+      <button type="button" id="shutdown-confirm-btn" class="btn btn-danger-solid">确认安全关闭</button>
+    </div>
   </dialog>
 </body>
 </html>

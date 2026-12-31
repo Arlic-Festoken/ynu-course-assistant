@@ -4,6 +4,7 @@ import json
 import secrets
 import struct
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from email.utils import formatdate
@@ -572,13 +573,22 @@ class BatchWindowRequest(BaseModel):
     is_open: bool | None = None
 
 
-def create_mock_admin_router(state: MockYnuState) -> APIRouter:
+def create_mock_admin_router(
+    state_or_getter: MockYnuState | Callable[[], MockYnuState | None],
+) -> APIRouter:
     """Create standardized /_mock/* admin control routes for mock & live dev UI."""
     router = APIRouter(prefix="/_mock", tags=["mock-admin"])
 
+    def _require_state() -> MockYnuState:
+        resolved = state_or_getter() if callable(state_or_getter) else state_or_getter
+        if resolved is None:
+            raise HTTPException(status_code=404, detail="Not Found")
+        return resolved
+
     @router.post("/release-seat")
     async def mock_release_seat(body: ReleaseSeatRequest) -> dict[str, Any]:
-        if not state.release_seat(body.teaching_class_id, seats=body.seats):
+        cur = _require_state()
+        if not cur.release_seat(body.teaching_class_id, seats=body.seats):
             raise HTTPException(status_code=404, detail="Unknown teaching_class_id")
         return {
             "ok": True,
@@ -588,7 +598,8 @@ def create_mock_admin_router(state: MockYnuState) -> APIRouter:
 
     @router.post("/ghost-seat")
     async def mock_ghost_seat(body: GhostSeatRequest) -> dict[str, Any]:
-        if not state.set_ghost_seat(body.teaching_class_id, enabled=body.enabled):
+        cur = _require_state()
+        if not cur.set_ghost_seat(body.teaching_class_id, enabled=body.enabled):
             raise HTTPException(status_code=404, detail="Unknown teaching_class_id")
         return {
             "ok": True,
@@ -598,26 +609,30 @@ def create_mock_admin_router(state: MockYnuState) -> APIRouter:
 
     @router.post("/expire-session")
     async def mock_expire_session() -> dict[str, Any]:
-        state.expire_current_session()
+        cur = _require_state()
+        cur.expire_current_session()
         return {"ok": True}
 
     @router.post("/rate-limit")
     async def mock_rate_limit(body: RateLimitRequest) -> dict[str, Any]:
-        state.set_rate_limit_responses(body.count)
-        return {"ok": True, "count": state.rate_limit_remaining}
+        cur = _require_state()
+        cur.set_rate_limit_responses(body.count)
+        return {"ok": True, "count": cur.rate_limit_remaining}
 
     @router.post("/switch-batch")
     async def mock_switch_batch(body: SwitchBatchRequest) -> dict[str, Any]:
-        state.switch_active_batch(body.batch_code, body.batch_name)
+        cur = _require_state()
+        cur.switch_active_batch(body.batch_code, body.batch_name)
         return {
             "ok": True,
-            "batch_code": state.active_batch_code,
-            "batch_name": state.active_batch_name,
+            "batch_code": cur.active_batch_code,
+            "batch_name": cur.active_batch_name,
         }
 
     @router.post("/set-select-error")
     async def mock_set_select_error(body: SelectErrorRequest) -> dict[str, Any]:
-        state.set_next_select_error(body.teaching_class_id, body.msg)
+        cur = _require_state()
+        cur.set_next_select_error(body.teaching_class_id, body.msg)
         return {
             "ok": True,
             "teaching_class_id": body.teaching_class_id,
@@ -626,25 +641,28 @@ def create_mock_admin_router(state: MockYnuState) -> APIRouter:
 
     @router.post("/server-error")
     async def mock_server_error(body: ServerErrorRequest) -> dict[str, Any]:
-        state.set_server_error_responses(body.count, mode=body.mode)
+        cur = _require_state()
+        cur.set_server_error_responses(body.count, mode=body.mode)
         return {
             "ok": True,
-            "count": state.server_error_remaining,
-            "mode": state.server_error_mode,
+            "count": cur.server_error_remaining,
+            "mode": cur.server_error_mode,
         }
 
     @router.post("/portal-status")
     async def mock_portal_status(body: PortalStatusRequest) -> dict[str, Any]:
-        state.set_portal_closed(not body.open, status_code=body.status_code)
+        cur = _require_state()
+        cur.set_portal_closed(not body.open, status_code=body.status_code)
         return {
             "ok": True,
-            "open": state.portal_closed_status is None,
-            "status_code": state.portal_closed_status or 200,
+            "open": cur.portal_closed_status is None,
+            "status_code": cur.portal_closed_status or 200,
         }
 
     @router.post("/batch-window")
     async def mock_batch_window(body: BatchWindowRequest) -> dict[str, Any]:
-        batch = state.set_active_batch_window(
+        cur = _require_state()
+        batch = cur.set_active_batch_window(
             opens_in_sec=body.opens_in_sec,
             is_open=body.is_open,
         )
@@ -660,7 +678,8 @@ def create_mock_admin_router(state: MockYnuState) -> APIRouter:
 
     @router.get("/state")
     async def mock_get_state() -> dict[str, Any]:
-        return state.summary()
+        cur = _require_state()
+        return cur.summary()
 
     return router
 

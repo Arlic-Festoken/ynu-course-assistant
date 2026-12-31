@@ -723,6 +723,27 @@ class SessionManager:
             self._emit_session_updated(snap)
             return snap
 
+    async def reset_for_mode_switch(self, new_session_store: SessionStore) -> SessionSnapshot:
+        """Reset in-memory session state when switching real <-> mock without deleting disk data."""
+        async with self._state_lock:
+            self._generation += 1
+            self._state = SessionState.LOGGED_OUT
+            self._creds = None
+            self._student_code = ""
+            self._campus = ""
+            self._campus_name = ""
+            self._batch_code = ""
+            self._batch_name = ""
+            self._available_batches = []
+            self._last_activity_monotonic = None
+            self._last_activity_at = None
+            self._pending_challenges.clear()
+            self._session_store = new_session_store
+
+            snap = self.snapshot()
+            self._emit_session_updated(snap)
+            return snap
+
     def get_auth_context(self) -> AuthContext:
         """Return active AuthContext credentials or raise SessionNotActiveError."""
         if self._state != SessionState.ACTIVE or self._creds is None:

@@ -57,6 +57,7 @@ const state = {
     authenticated: true,
   },
   preflight: null,
+  runtimeInfo: null,
   session: null,
   monitor: null,
   settings: {
@@ -1054,16 +1055,14 @@ function togglePreflightAutoWatch() {
   showToast(`已开启自动守候：每 ${aw.intervalSec} 秒低频检测教务入口是否开放。`, "info", 3500);
 }
 
-async function copyKeepAwakeCommand() {
-  const cmd = state.preflight && state.preflight.keep_awake_command;
-  if (!cmd) return;
-  const btn = $("pf-copy-cmd-btn");
+async function copyTextSafe(text, successMsg) {
+  if (!text) return false;
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(cmd);
+      await navigator.clipboard.writeText(text);
     } else {
       const area = document.createElement("textarea");
-      area.value = cmd;
+      area.value = text;
       area.setAttribute("readonly", "");
       area.className = "sr-only";
       document.body.appendChild(area);
@@ -1071,13 +1070,199 @@ async function copyKeepAwakeCommand() {
       document.execCommand("copy");
       area.remove();
     }
-    btn.textContent = "已复制";
-    showToast("防休眠命令已复制到剪贴板", "success", 2500);
-    window.setTimeout(() => {
-      btn.textContent = "一键复制命令";
-    }, 1800);
+    if (successMsg) showToast(successMsg, "success", 2500);
+    return true;
   } catch {
-    showToast("复制失败，请手动选中命令复制", "warn");
+    showToast("复制失败，请手动选中复制", "warn");
+    return false;
+  }
+}
+
+async function loadRuntimeInfo() {
+  try {
+    const info = await apiFetch("/api/runtime/info", { handle401: false });
+    state.runtimeInfo = info;
+    renderRuntimeInfo();
+    return info;
+  } catch {
+    return null;
+  }
+}
+
+function renderRuntimeInfo() {
+  const info = state.runtimeInfo;
+  if (!info) return;
+
+  const isMock = info.mode === "mock";
+  const canSwitch = Boolean(info.can_switch_mode);
+  const canShutdown = Boolean(info.can_shutdown);
+
+  const modeBar = $("mode-switch-bar");
+  if (modeBar) modeBar.hidden = !canSwitch;
+  const realBtn = $("mode-real-btn");
+  const mockBtn = $("mode-mock-btn");
+  if (realBtn) realBtn.setAttribute("aria-pressed", String(!isMock));
+  if (mockBtn) mockBtn.setAttribute("aria-pressed", String(isMock));
+
+  const wbModeBtn = $("wb-mode-switch-btn");
+  if (wbModeBtn) {
+    wbModeBtn.hidden = !canSwitch;
+    wbModeBtn.textContent = isMock ? "切回真实教务" : "切到模拟体验";
+  }
+
+  for (const id of ["pf-shutdown-btn", "wb-shutdown-btn"]) {
+    const btn = $(id);
+    if (btn) btn.hidden = !canShutdown;
+  }
+
+  const ka = info.keep_awake;
+  if (ka) {
+    const kaPill = $("pf-keep-awake-auto-pill");
+    const kaDetail = $("pf-keep-awake-auto-detail");
+    const kaToggle = $("pf-keep-awake-toggle-btn");
+    const wbKaBtn = $("wb-keep-awake-btn");
+
+    if (kaPill) {
+      if (ka.active) {
+        kaPill.textContent = "已自动开启";
+        kaPill.className = "pill pill-emerald";
+      } else if (ka.supported) {
+        kaPill.textContent = "未开启";
+        kaPill.className = "pill pill-slate";
+      } else {
+        kaPill.textContent = "需手动设置";
+        kaPill.className = "pill pill-amber";
+      }
+    }
+    if (kaDetail) kaDetail.textContent = ka.detail || "";
+    if (kaToggle) {
+      kaToggle.hidden = !(info.is_loopback && ka.supported);
+      kaToggle.textContent = ka.active ? "暂时关闭" : "开启防休眠";
+    }
+    if (wbKaBtn) {
+      wbKaBtn.hidden = !(info.is_loopback && ka.supported);
+      wbKaBtn.setAttribute("aria-pressed", String(Boolean(ka.active)));
+      wbKaBtn.textContent = ka.active ? "防休眠：开" : "防休眠：关";
+    }
+  }
+
+  $("device-local-url").textContent = info.local_url || "http://127.0.0.1:8765";
+  const lanRow = $("device-lan-row");
+  const pinBox = $("device-pin-box");
+  const localTip = $("device-local-only-tip");
+  if (info.lan_enabled && info.lan_url) {
+    if (lanRow) lanRow.hidden = false;
+    $("device-lan-url").textContent = info.lan_url;
+    if (localTip) localTip.hidden = true;
+    if (info.lan_pin) {
+      if (pinBox) pinBox.hidden = false;
+      $("device-lan-pin").textContent = info.lan_pin;
+    } else if (pinBox) {
+      pinBox.hidden = true;
+    }
+  } else {
+    if (lanRow) lanRow.hidden = true;
+    if (pinBox) pinBox.hidden = true;
+    if (localTip) localTip.hidden = false;
+  }
+}
+
+async function handleSwitchMode(targetMock) {
+  if (!state.runtimeInfo || !state.runtimeInfo.can_switch_mode) return;
+  const currentMock = state.runtimeInfo.mode === "mock";
+  if (targetMock === currentMock) return;
+
+  const realBtn = $("mode-real-btn");
+  const mockBtn = $("mode-mock-btn");
+  const wbBtn = $("wb-mode-switch-btn");
+  if (realBtn) realBtn.disabled = true;
+  if (mockBtn) mockBtn.disabled = true;
+  if (wbBtn) wbBtn.disabled = true;
+
+  try {
+    const updated = await apiFetch("/api/runtime/mode", {
+      method: "POST",
+      body: { mock: Boolean(targetMock) },
+    });
+    state.runtimeInfo = updated;
+    renderRuntimeInfo();
+    clearWorkbenchSessionData();
+    switchStage("preflight");
+    await loadPreflight();
+    showToast(
+      targetMock
+        ? "已切换至离线模拟体验模式！点击下方进入后，输入任意学号密码与验证码 1234 即可试玩。"
+        : "已切回真实云南大学教务模式，正在重新检测校园网连通性。",
+      "success",
+      4500,
+    );
+  } catch (err) {
+    showToast(err.message || "切换运行模式失败", "error");
+  } finally {
+    if (realBtn) realBtn.disabled = false;
+    if (mockBtn) mockBtn.disabled = false;
+    if (wbBtn) wbBtn.disabled = false;
+  }
+}
+
+async function handleToggleKeepAwake() {
+  if (!state.runtimeInfo || !state.runtimeInfo.is_loopback) return;
+  const currentlyActive = Boolean(state.runtimeInfo.keep_awake?.active);
+  try {
+    const status = await apiFetch("/api/runtime/keep-awake", {
+      method: "POST",
+      body: { enabled: !currentlyActive },
+    });
+    state.runtimeInfo.keep_awake = status;
+    renderRuntimeInfo();
+    showToast(
+      status.active ? "已开启内置防休眠保护，后台抢课不断线。" : "已关闭内置防休眠保护。",
+      "info",
+      2800,
+    );
+  } catch (err) {
+    showToast(err.message || "切换防休眠失败", "error");
+  }
+}
+
+async function openDeviceAccessDialog() {
+  await loadRuntimeInfo();
+  $("device-access-dialog").showModal();
+}
+
+function showShutdownCompletedState() {
+  stopCountdownTimer();
+  stopPreflightAutoWatch();
+  disconnectSse();
+  const banner = $("server-shutdown-banner");
+  if (banner) banner.hidden = false;
+  document.title = `[已安全关闭] ${BASE_DOCUMENT_TITLE}`;
+}
+
+async function handleConfirmShutdown() {
+  const btn = $("shutdown-confirm-btn");
+  btn.disabled = true;
+  try {
+    await apiFetch("/api/runtime/shutdown", { method: "POST" });
+    $("shutdown-dialog").close();
+    showShutdownCompletedState();
+    showToast("选课助手已安全退出，现在可以关闭此网页标签。", "success", 8000);
+  } catch (err) {
+    showToast(err.message || "安全关闭服务失败", "error");
+    btn.disabled = false;
+  }
+}
+
+async function copyKeepAwakeCommand() {
+  const cmd = state.preflight && state.preflight.keep_awake_command;
+  if (!cmd) return;
+  const btn = $("pf-copy-cmd-btn");
+  const ok = await copyTextSafe(cmd, "防休眠备用命令已复制到剪贴板");
+  if (ok && btn) {
+    btn.textContent = "已复制";
+    window.setTimeout(() => {
+      btn.textContent = "一键复制备用命令";
+    }, 1800);
   }
 }
 
@@ -3545,6 +3730,21 @@ function connectSse() {
     state.settings = settings;
     renderMonitorBar();
   });
+
+  source.addEventListener("runtime_updated", () => {
+    loadRuntimeInfo();
+  });
+
+  source.addEventListener("keep_awake_updated", (event) => {
+    const status = parseSsePayload(event);
+    if (!status || !state.runtimeInfo) return;
+    state.runtimeInfo.keep_awake = status;
+    renderRuntimeInfo();
+  });
+
+  source.addEventListener("server_shutdown", () => {
+    showShutdownCompletedState();
+  });
 }
 
 /* ==================== BOOT & EVENT WIRING ==================== */
@@ -3598,11 +3798,29 @@ function bindEvents() {
   // Stage 0: LAN PIN
   $("lan-pin-form").addEventListener("submit", handleLanPinSubmit);
 
-  // Stage 1: Preflight
+  // Stage 1: Preflight & zero-terminal controls
   $("preflight-recheck-btn").addEventListener("click", () => loadPreflight());
   $("pf-copy-cmd-btn").addEventListener("click", copyKeepAwakeCommand);
   $("pf-autowatch-btn").addEventListener("click", togglePreflightAutoWatch);
   $("preflight-enter-btn").addEventListener("click", handleEnterFromPreflight);
+  $("mode-real-btn").addEventListener("click", () => handleSwitchMode(false));
+  $("mode-mock-btn").addEventListener("click", () => handleSwitchMode(true));
+  $("pf-keep-awake-toggle-btn").addEventListener("click", handleToggleKeepAwake);
+  $("pf-device-access-btn").addEventListener("click", openDeviceAccessDialog);
+  $("pf-shutdown-btn").addEventListener("click", () => $("shutdown-dialog").showModal());
+
+  // Device access & shutdown modals
+  $("device-access-close-btn").addEventListener("click", () => $("device-access-dialog").close());
+  $("device-access-close-x").addEventListener("click", () => $("device-access-dialog").close());
+  $("device-copy-local-btn").addEventListener("click", () => {
+    copyTextSafe($("device-local-url").textContent, "本机访问地址已复制");
+  });
+  $("device-copy-lan-btn").addEventListener("click", () => {
+    copyTextSafe($("device-lan-url").textContent, "手机局域网访问地址已复制");
+  });
+  $("shutdown-cancel-btn").addEventListener("click", () => $("shutdown-dialog").close());
+  $("shutdown-close-x").addEventListener("click", () => $("shutdown-dialog").close());
+  $("shutdown-confirm-btn").addEventListener("click", handleConfirmShutdown);
 
   // Stage 2: Login
   $("login-retry-restore-btn").addEventListener("click", handleRetrySessionRestore);
@@ -3646,6 +3864,13 @@ function bindEvents() {
     }
   });
   $("open-settings-btn").addEventListener("click", openSettingsDialog);
+  $("wb-keep-awake-btn").addEventListener("click", handleToggleKeepAwake);
+  $("wb-device-access-btn").addEventListener("click", openDeviceAccessDialog);
+  $("wb-mode-switch-btn").addEventListener("click", () => {
+    const currentlyMock = state.runtimeInfo?.mode === "mock";
+    handleSwitchMode(!currentlyMock);
+  });
+  $("wb-shutdown-btn").addEventListener("click", () => $("shutdown-dialog").showModal());
   $("wb-open-preflight-btn").addEventListener("click", async () => {
     switchStage("preflight");
     await loadPreflight();
@@ -3702,7 +3927,7 @@ function bindEvents() {
 
 async function proceedAfterLanAuth() {
   switchStage("preflight");
-  const report = await loadPreflight();
+  const [report] = await Promise.all([loadPreflight(), loadRuntimeInfo()]);
   connectSse();
 
   if (!report || !report.ready_for_login) {

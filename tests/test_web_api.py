@@ -27,8 +27,10 @@ from ynu_course_assistant.cli import main as cli_main
 from ynu_course_assistant.config import AppConfig
 from ynu_course_assistant.engine import MonitorState
 from ynu_course_assistant.engine.rate_limiter import Priority, RateLimiter
+from ynu_course_assistant.keep_awake import KeepAwakeManager
 from ynu_course_assistant.mock_server import VALID_MOCK_CAPTCHA
 from ynu_course_assistant.storage.db import StateDB, WatchStatus
+from ynu_course_assistant.storage.session_store import StoredSession
 from ynu_course_assistant.web import (
     MAX_ACTIVE_WATCH_ITEMS,
     SECURITY_RESPONSE_HEADERS,
@@ -36,6 +38,7 @@ from ynu_course_assistant.web import (
     SecurityMiddleware,
     create_app,
 )
+from ynu_course_assistant.web.app import resolve_static_dir
 
 
 class _RecordingRateLimiter(RateLimiter):
@@ -1566,3 +1569,191 @@ async def test_scheduled_start_ignore_wait_retry_restore_and_heartbeat_window_po
             retry_resp = await client.post("/api/auth/retry-restore")
             assert retry_resp.status_code == 200
             assert retry_resp.json()["state"] == "ACTIVE"
+
+
+async def test_keep_awake_manager_and_runtime_webui_control_apis(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. KeepAwakeManager unit tests for macOS, Windows, and Linux (fully mocked, no side effects)
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.alive = True
+            self.terminated = False
+
+        def poll(self) -> int | None:
+            return None if self.alive else 0
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.alive = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.alive = False
+            return 0
+
+        def kill(self) -> None:
+            self.alive = False
+
+    spawned_cmds: list[list[str]] = []
+    fake_proc = _FakeProc()
+
+    def _fake_popen(cmd: list[str], **_kwargs: Any) -> _FakeProc:
+        spawned_cmds.append(cmd)
+        return fake_proc
+
+    mac_ka = KeepAwakeManager(
+        os_name="Darwin",
+        which=lambda name: "/usr/bin/caffeinate" if name == "caffeinate" else None,
+        popen=_fake_popen,
+    )
+    assert mac_ka.status().supported is True
+    assert mac_ka.status().active is False
+    st_on = mac_ka.start()
+    assert st_on.active is True
+    assert st_on.method == "caffeinate"
+    assert spawned_cmds and spawned_cmds[0][:3] == ["/usr/bin/caffeinate", "-di", "-w"]
+    st_off = mac_ka.stop()
+    assert st_off.active is False
+    assert fake_proc.terminated is True
+
+    win_calls: list[int] = []
+
+    def _fake_win_set(flags: int) -> int:
+        win_calls.append(flags)
+        return 1
+
+    win_ka = KeepAwakeManager(
+        os_name="Windows",
+        win_set_state=_fake_win_set,
+    )
+    assert win_ka.start().active is True
+    assert win_calls == [0x80000001]
+    assert win_ka.stop().active is False
+    assert win_calls == [0x80000001, 0x80000000]
+
+    linux_missing = KeepAwakeManager(os_name="Linux", which=lambda _name: None)
+    assert linux_missing.status().supported is False
+    assert linux_missing.start().active is False
+
+    # 2. resolve_static_dir supports PyInstaller _MEIPASS bundle path
+    fake_bundle = tmp_data_dir / "bundle"
+    bundled_static = fake_bundle / "ynu_course_assistant" / "web" / "static"
+    bundled_static.mkdir(parents=True)
+    monkeypatch.setattr("sys._MEIPASS", str(fake_bundle), raising=False)
+    assert resolve_static_dir() == bundled_static
+    monkeypatch.delattr("sys._MEIPASS", raising=False)
+    assert resolve_static_dir().name == "static"
+
+    # 3. Live Web UI mode switching (real -> mock -> real), keep-awake toggle, and shutdown API
+    shutdown_called = False
+
+    def _on_shutdown() -> None:
+        nonlocal shutdown_called
+        shutdown_called = True
+
+    fake_ka = KeepAwakeManager(
+        os_name="Windows",
+        win_set_state=lambda _flags: 1,
+    )
+    real_cfg = AppConfig(data_dir=tmp_data_dir, mock=False, lan=False)
+    app = create_app(
+        real_cfg,
+        rate_limiter=_RecordingRateLimiter(),
+        keep_awake_manager=fake_ka,
+        local_url="http://127.0.0.1:8765",
+        shutdown_callback=_on_shutdown,
+    )
+    async with app.router.lifespan_context(app), _make_client(app) as client:
+        # Persist a real session.json to confirm mock toggle never overwrites real credentials
+        app.state.runtime.session_store.save(
+            StoredSession(student_code="20239990001", token="real-tok-keep")
+        )
+
+        # In real mode, /_mock/* returns 404
+        assert (await client.get("/_mock/state")).status_code == 404
+
+        info_real = (await client.get("/api/runtime/info")).json()
+        assert info_real["mode"] == "real"
+        assert info_real["can_switch_mode"] is True
+        assert info_real["can_shutdown"] is True
+        assert info_real["lan_pin"] is None
+        assert info_real["keep_awake"]["active"] is False
+
+        # Toggle keep-awake ON and OFF via Web UI API
+        ka_on = (await client.post("/api/runtime/keep-awake", json={"enabled": True})).json()
+        assert ka_on["active"] is True
+        ka_off = (await client.post("/api/runtime/keep-awake", json={"enabled": False})).json()
+        assert ka_off["active"] is False
+
+        # Live switch to mock mode without restarting server
+        sw_mock = await client.post("/api/runtime/mode", json={"mock": True})
+        assert sw_mock.status_code == 200
+        assert sw_mock.json()["mode"] == "mock"
+        assert (await client.get("/_mock/state")).status_code == 200
+        pf_mock = (await client.get("/api/preflight")).json()
+        assert pf_mock["mode"] == "mock"
+        assert pf_mock["ready_for_login"] is True
+
+        # Switch back to real mode: /_mock/* returns 404 again and real session.json survived!
+        sw_real = await client.post("/api/runtime/mode", json={"mock": False})
+        assert sw_real.status_code == 200
+        assert sw_real.json()["mode"] == "real"
+        assert (await client.get("/_mock/state")).status_code == 404
+        assert real_cfg.session_path.is_file()
+        assert "real-tok-keep" in real_cfg.session_path.read_text(encoding="utf-8")
+
+        # Shutdown API triggers callback cleanly
+        shut_resp = await client.post("/api/runtime/shutdown")
+        assert shut_resp.status_code == 200
+        assert shut_resp.json()["ok"] is True
+        await asyncio.sleep(0.32)
+        assert shutdown_called is True
+
+    # 4. LAN security: loopback sees LAN PIN; remote LAN client NEVER sees PIN & gets 403 on ops
+    lan_cfg = AppConfig(
+        data_dir=tmp_data_dir / "lan-ctrl",
+        mock=True,
+        lan=True,
+        host="0.0.0.0",
+    )
+    lan_app = create_app(
+        lan_cfg,
+        lan_pin="246810",
+        rate_limiter=_RecordingRateLimiter(),
+        lan_url="http://192.168.1.20:8765",
+        shutdown_callback=lambda: None,
+    )
+    async with lan_app.router.lifespan_context(lan_app):
+        # Loopback sees PIN and controls
+        async with _make_client(lan_app) as local_client:
+            local_info = (await local_client.get("/api/runtime/info")).json()
+            assert local_info["lan_pin"] == "246810"
+            assert local_info["lan_url"] == "http://192.168.1.20:8765"
+            assert local_info["can_switch_mode"] is True
+            assert local_info["can_shutdown"] is True
+
+        # Remote LAN client authenticates with PIN, still NEVER gets lan_pin and cannot switch/stop
+        remote_transport = httpx.ASGITransport(
+            app=lan_app,
+            client=("192.168.1.99", 51234),
+        )
+        async with httpx.AsyncClient(
+            transport=remote_transport,
+            base_url="http://192.168.1.20:8765",
+        ) as remote_client:
+            auth_resp = await remote_client.post("/api/lan-auth", json={"pin": "246810"})
+            assert auth_resp.status_code == 200
+            remote_info = (await remote_client.get("/api/runtime/info")).json()
+            assert remote_info["lan_pin"] is None
+            assert remote_info["can_switch_mode"] is False
+            assert remote_info["can_shutdown"] is False
+
+            assert (
+                await remote_client.post("/api/runtime/mode", json={"mock": False})
+            ).status_code == 403
+            assert (
+                await remote_client.post("/api/runtime/keep-awake", json={"enabled": True})
+            ).status_code == 403
+            assert (await remote_client.post("/api/runtime/shutdown")).status_code == 403

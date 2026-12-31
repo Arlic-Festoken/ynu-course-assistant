@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Run pytest (warnings as errors)
+        run: uv run pytest -v -W error
+
+      - name: Run ruff lint
+        run: uv run ruff check src tests
+
+      - name: Run mypy strict type check
+        run: uv run mypy src tests
+
+      - name: Validate frontend JS & shell launchers
+        run: |
+          node --check src/ynu_course_assistant/web/static/app.js
+          node --check src/ynu_course_assistant/web/static/theme-init.js
+          bash -n 一键启动-macOS.command
+          bash -n start-linux.sh

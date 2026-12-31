@@ -227,6 +227,16 @@ def config_from_args(args: argparse.Namespace) -> AppConfig:
     return config
 
 
+def _is_port_in_use(host: str, port: int) -> bool:
+    """Quick non-intrusive check whether a local TCP listener already occupies `port`."""
+    probe_host = "127.0.0.1" if host in {"0.0.0.0", "", "::"} else host
+    try:
+        with socket.create_connection((probe_host, port), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
 def main(argv: list[str] | None = None) -> None:
     """CLI entrypoint for launching the YNU Course Assistant web server."""
     parser = build_parser()
@@ -236,11 +246,29 @@ def main(argv: list[str] | None = None) -> None:
     except ValueError as exc:
         parser.error(str(exc))
 
-    app = create_app(config)
+    local_url = _resolve_local_url(config)
+    if _is_port_in_use(config.host, config.port):
+        print(
+            f"[提示] 端口 {config.port} 已有服务在运行（可能已打开过一次选课助手）。\n"
+            f"       正在为你直接打开网页界面：{local_url}",
+            flush=True,
+        )
+        if not args.no_browser:
+            with contextlib.suppress(Exception):
+                webbrowser.open(local_url)
+        return
+
+    lan_ip = detect_lan_ipv4() if config.lan else None
+    lan_url = f"http://{lan_ip}:{config.port}" if (config.lan and lan_ip) else None
+
+    app = create_app(
+        config,
+        enable_keep_awake=True,
+        local_url=local_url,
+        lan_url=lan_url,
+    )
     runtime = app.state.runtime
     lan_pin = runtime.security.pin
-    lan_ip = detect_lan_ipv4() if config.lan else None
-    local_url = _resolve_local_url(config)
 
     print(
         format_startup_banner(config, lan_pin=lan_pin, lan_ip=lan_ip),
@@ -263,9 +291,17 @@ def main(argv: list[str] | None = None) -> None:
     )
     server = GracefulUvicornServer(uvicorn_config, runtime.event_bus)
 
+    def _trigger_web_shutdown() -> None:
+        server.should_exit = True
+        with contextlib.suppress(Exception):
+            runtime.event_bus.close()
+
+    runtime.shutdown_callback = _trigger_web_shutdown
+
     try:
         server.run()
     finally:
+        runtime.keep_awake.stop()
         if browser_timer is not None:
             browser_timer.cancel()
 

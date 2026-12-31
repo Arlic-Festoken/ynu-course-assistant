@@ -425,12 +425,18 @@ class YnuApiClient:
         logging.getLogger("httpx").setLevel(logging.WARNING)
         logging.getLogger("httpcore").setLevel(logging.WARNING)
 
+        self._client = self._build_http_client(transport)
+
+    def _build_http_client(
+        self,
+        transport: httpx.AsyncBaseTransport | None,
+    ) -> httpx.AsyncClient:
         isolated_jar = http.cookiejar.CookieJar(policy=_NoStoreCookiePolicy())
-        connect_timeout = min(5.0, timeout_sec)
+        connect_timeout = min(5.0, self.timeout_sec)
         client_kwargs: dict[str, Any] = {
             "timeout": httpx.Timeout(
                 connect=connect_timeout,
-                read=timeout_sec,
+                read=self.timeout_sec,
                 write=connect_timeout,
                 pool=connect_timeout,
             ),
@@ -445,12 +451,22 @@ class YnuApiClient:
         }
         if transport is not None:
             client_kwargs["transport"] = transport
-        elif verify_tls:
+        elif self.verify_tls:
             client_kwargs["verify"] = ssl.create_default_context(cafile=certifi.where())
         else:
             client_kwargs["verify"] = False
+        return httpx.AsyncClient(**client_kwargs)
 
-        self._client = httpx.AsyncClient(**client_kwargs)
+    async def replace_transport(
+        self,
+        transport: httpx.AsyncBaseTransport | None,
+    ) -> None:
+        """Swap underlying HTTP transport cleanly (used for live mock <-> real switching)."""
+        old_client = self._client
+        self._client = self._build_http_client(transport)
+        self._clock_offset_ms = 0
+        self._last_latency_ms = None
+        await old_client.aclose()
 
     @property
     def last_latency_ms(self) -> float | None:

@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import math
+import sys
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -12,7 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import httpx
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
@@ -43,6 +44,7 @@ from ynu_course_assistant.engine import (
     TooManySubscribersError,
     run_preflight,
 )
+from ynu_course_assistant.keep_awake import KeepAwakeManager, KeepAwakeStatus
 from ynu_course_assistant.mock_server import (
     MockYnuState,
     create_mock_admin_router,
@@ -76,7 +78,17 @@ _PREF_POLL_MAX = "poll_interval_max_sec"
 MAX_ACTIVE_WATCH_ITEMS: int = 12
 _DEFAULT_SEARCH_CACHE_TTL_SEC: float = 8.0
 _MAX_SEARCH_CACHE_ENTRIES: int = 32
-_STATIC_DIR = Path(__file__).resolve().parent / "static"
+def resolve_static_dir() -> Path:
+    """Resolve static web UI directory for both source runs and PyInstaller frozen bundles."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(str(meipass)) / "ynu_course_assistant" / "web" / "static"
+        if bundled.is_dir():
+            return bundled
+    return Path(__file__).resolve().parent / "static"
+
+
+_STATIC_DIR = resolve_static_dir()
 _SENSITIVE_FIELD_SUBSTRINGS: tuple[str, ...] = (
     "password",
     "passwd",
@@ -235,6 +247,32 @@ class LogsResponse(BaseModel):
     items: list[AuditLogRecord]
 
 
+class RuntimeInfoResponse(BaseModel):
+    mode: Literal["real", "mock"]
+    local_url: str
+    lan_enabled: bool
+    lan_readonly: bool
+    lan_url: str | None
+    lan_pin: str | None
+    is_loopback: bool
+    keep_awake: KeepAwakeStatus
+    can_switch_mode: bool
+    can_shutdown: bool
+
+
+class RuntimeModeRequest(BaseModel):
+    mock: bool
+
+
+class KeepAwakeToggleRequest(BaseModel):
+    enabled: bool
+
+
+class ShutdownResponse(BaseModel):
+    ok: bool
+    message: str
+
+
 @dataclass
 class AppRuntime:
     """Live runtime dependencies attached to `app.state.runtime`."""
@@ -249,6 +287,10 @@ class AppRuntime:
     monitor: CourseMonitor
     security: LanAuthGuard
     mock_state: MockYnuState | None
+    keep_awake: KeepAwakeManager
+    local_url: str
+    lan_url: str | None = None
+    shutdown_callback: Callable[[], None] | None = None
 
 
 def _is_sensitive_name(name: str) -> bool:
@@ -343,6 +385,11 @@ def create_app(
     security_clock: Callable[[], float] = time.monotonic,
     sse_keepalive_sec: float = 15.0,
     search_cache_ttl_sec: float = _DEFAULT_SEARCH_CACHE_TTL_SEC,
+    keep_awake_manager: KeepAwakeManager | None = None,
+    enable_keep_awake: bool = False,
+    local_url: str | None = None,
+    lan_url: str | None = None,
+    shutdown_callback: Callable[[], None] | None = None,
 ) -> FastAPI:
     """Create the configured FastAPI application with security guards and runtime state."""
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -351,9 +398,12 @@ def create_app(
 
     db = StateDB(config.db_path)
     db.init_schema()
-    session_store = SessionStore(config.session_path)
+    real_session_store = SessionStore(config.session_path)
+    mock_session_store = SessionStore(config.data_dir / "mock_session.json")
+    active_session_store = mock_session_store if config.mock else real_session_store
 
     mock_state: MockYnuState | None = None
+    real_transport = transport if not config.mock else None
     effective_transport = transport
     if config.mock and effective_transport is None:
         mock_app, mock_state = create_mock_ynu_app()
@@ -381,7 +431,7 @@ def create_app(
     session_manager = SessionManager(
         config=config,
         client=client,
-        session_store=session_store,
+        session_store=active_session_store,
         db=db,
         event_bus=event_bus,
         rate_limiter=effective_rate_limiter,
@@ -406,11 +456,14 @@ def create_app(
 
     session_manager.register_heartbeat_guard(_should_skip_heartbeat)
     security = LanAuthGuard(config, pin=lan_pin, clock=security_clock)
+    keep_awake = keep_awake_manager if keep_awake_manager is not None else KeepAwakeManager()
+    resolved_local_url = local_url or f"http://127.0.0.1:{config.port}"
+    mode_switch_lock = asyncio.Lock()
 
     runtime = AppRuntime(
         config=config,
         db=db,
-        session_store=session_store,
+        session_store=active_session_store,
         client=client,
         rate_limiter=effective_rate_limiter,
         event_bus=event_bus,
@@ -418,11 +471,17 @@ def create_app(
         monitor=monitor,
         security=security,
         mock_state=mock_state,
+        keep_awake=keep_awake,
+        local_url=resolved_local_url,
+        lan_url=lan_url if (config.lan or config.lan_readonly) else None,
+        shutdown_callback=shutdown_callback,
     )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         db.init_schema()
+        if enable_keep_awake:
+            keep_awake.start()
         try:
             db.prune_logs()
         except Exception:
@@ -436,6 +495,10 @@ def create_app(
         try:
             yield
         finally:
+            try:
+                keep_awake.stop()
+            except Exception:
+                logger.exception("Error stopping keep-awake manager")
             try:
                 await monitor.shutdown()
             except Exception:
@@ -505,13 +568,36 @@ def create_app(
             raise HTTPException(status_code=400, detail="当前未选择有效的选课轮次")
         return creds, snap
 
+    def _build_runtime_info(request: Request) -> RuntimeInfoResponse:
+        is_loopback = security.is_trusted_loopback_request(request)
+        lan_enabled = security.lan_enabled
+        return RuntimeInfoResponse(
+            mode="mock" if runtime.config.mock else "real",
+            local_url=runtime.local_url,
+            lan_enabled=lan_enabled,
+            lan_readonly=security.lan_readonly,
+            lan_url=runtime.lan_url if lan_enabled else None,
+            lan_pin=security.pin if (is_loopback and lan_enabled) else None,
+            is_loopback=is_loopback,
+            keep_awake=keep_awake.status(),
+            can_switch_mode=is_loopback,
+            can_shutdown=is_loopback and runtime.shutdown_callback is not None,
+        )
+
+    def _require_loopback_control(request: Request, action: str) -> None:
+        if not security.is_trusted_loopback_request(request):
+            raise HTTPException(
+                status_code=403,
+                detail=f"为保护安全，仅允许在本机（127.0.0.1）执行「{action}」操作",
+            )
+
     @app.get("/api/health", response_model=HealthResponse)
     async def api_health() -> HealthResponse:
         mon_snap = monitor.snapshot()
         return HealthResponse(
             ok=True,
             uptime_sec=round(max(0.0, time.monotonic() - started_at_monotonic), 1),
-            mode="mock" if config.mock else "real",
+            mode="mock" if runtime.config.mock else "real",
             active_watch_count=mon_snap.active_watch_count,
             max_active_watch_items=MAX_ACTIVE_WATCH_ITEMS,
             sse_subscribers=event_bus.subscriber_count,
@@ -522,10 +608,89 @@ def create_app(
             ),
         )
 
+    @app.get("/api/runtime/info", response_model=RuntimeInfoResponse)
+    async def api_runtime_info(request: Request) -> RuntimeInfoResponse:
+        return _build_runtime_info(request)
+
+    @app.post("/api/runtime/mode", response_model=RuntimeInfoResponse)
+    async def api_runtime_mode(
+        request: Request,
+        body: RuntimeModeRequest,
+    ) -> RuntimeInfoResponse:
+        _require_loopback_control(request, "切换运行模式")
+        async with mode_switch_lock:
+            if body.mock != runtime.config.mock:
+                await monitor.pause("切换运行模式")
+                search_cache.clear()
+                effective_rate_limiter.reset_breaker()
+
+                if body.mock:
+                    new_mock_app, new_mock_state = create_mock_ynu_app()
+                    await client.replace_transport(httpx.ASGITransport(app=new_mock_app))
+                    runtime.mock_state = new_mock_state
+                    runtime.config = runtime.config.model_copy(update={"mock": True})
+                    runtime.session_store = mock_session_store
+                    await session_manager.reset_for_mode_switch(mock_session_store)
+                    db.append_log(
+                        level="INFO",
+                        event_type="runtime_mode_switched",
+                        message="已切换至本地离线模拟演练模式（不会请求真实教务系统）",
+                        details={"mode": "mock"},
+                    )
+                else:
+                    await client.replace_transport(real_transport)
+                    runtime.mock_state = None
+                    runtime.config = runtime.config.model_copy(update={"mock": False})
+                    runtime.session_store = real_session_store
+                    await session_manager.reset_for_mode_switch(real_session_store)
+                    db.append_log(
+                        level="INFO",
+                        event_type="runtime_mode_switched",
+                        message="已切换至真实教务选课模式",
+                        details={"mode": "real"},
+                    )
+                event_bus.publish_event(
+                    "runtime_updated",
+                    {"mode": "mock" if runtime.config.mock else "real"},
+                )
+        return _build_runtime_info(request)
+
+    @app.post("/api/runtime/keep-awake", response_model=KeepAwakeStatus)
+    async def api_runtime_keep_awake(
+        request: Request,
+        body: KeepAwakeToggleRequest,
+    ) -> KeepAwakeStatus:
+        _require_loopback_control(request, "切换防休眠设置")
+        status = keep_awake.start() if body.enabled else keep_awake.stop()
+        event_bus.publish_event("keep_awake_updated", status.model_dump(mode="json"))
+        return status
+
+    @app.post("/api/runtime/shutdown", response_model=ShutdownResponse)
+    async def api_runtime_shutdown(request: Request) -> ShutdownResponse:
+        _require_loopback_control(request, "关闭本地选课助手")
+        if runtime.shutdown_callback is None:
+            raise HTTPException(
+                status_code=400,
+                detail="当前运行方式未托管进程生命周期，请直接关闭启动窗口",
+            )
+        await monitor.pause("用户通过网页安全关闭助手")
+        keep_awake.stop()
+        event_bus.publish_event(
+            "server_shutdown",
+            {"message": "选课助手正在安全关闭，可关闭此浏览器标签页"},
+        )
+        cb = runtime.shutdown_callback
+        loop = asyncio.get_running_loop()
+        loop.call_later(0.25, cb)
+        return ShutdownResponse(
+            ok=True,
+            message="选课助手已安全停止监控与防休眠，正在退出本地服务",
+        )
+
     @app.get("/api/preflight", response_model=PreflightReport)
     async def api_preflight() -> PreflightReport:
         await effective_rate_limiter.acquire("interactive")
-        return await run_preflight(config, client)
+        return await run_preflight(runtime.config, client)
 
     @app.get("/api/lan-auth/status", response_model=LanAuthStatusResponse)
     async def api_lan_auth_status(request: Request) -> LanAuthStatusResponse:
@@ -1176,23 +1341,27 @@ def create_app(
             },
         )
 
-    if config.mock and mock_state is not None:
-        app.include_router(create_mock_admin_router(mock_state))
+    app.include_router(
+        create_mock_admin_router(
+            lambda: runtime.mock_state if runtime.config.mock else None
+        )
+    )
 
-    if _STATIC_DIR.is_dir():
-        app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
+    static_dir = resolve_static_dir()
+    if static_dir.is_dir():
+        app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
     @app.get("/", response_model=None)
     @app.get("/index.html", response_model=None)
     async def serve_index() -> Response:
-        index_path = _STATIC_DIR / "index.html"
+        index_path = static_dir / "index.html"
         if index_path.is_file():
             return FileResponse(index_path)
         return HTMLResponse(content=_PLACEHOLDER_INDEX_HTML, status_code=200)
 
     @app.get("/favicon.ico", response_model=None)
     async def serve_favicon() -> Response:
-        favicon_path = _STATIC_DIR / "favicon.ico"
+        favicon_path = static_dir / "favicon.ico"
         if favicon_path.is_file():
             return FileResponse(favicon_path)
         return Response(status_code=204)
@@ -1205,6 +1374,7 @@ __all__ = [
     "BatchesResponse",
     "CaptchaResponse",
     "HealthResponse",
+    "KeepAwakeToggleRequest",
     "LanAuthRequest",
     "LanAuthResponse",
     "LanAuthStatusResponse",
@@ -1212,10 +1382,13 @@ __all__ = [
     "LogsResponse",
     "MAX_ACTIVE_WATCH_ITEMS",
     "PauseMonitorRequest",
+    "RuntimeInfoResponse",
+    "RuntimeModeRequest",
     "SelectBatchRequest",
     "SelectedCoursesResponse",
     "SettingsResponse",
     "SettingsUpdateRequest",
+    "ShutdownResponse",
     "WatchCleanupResponse",
     "WatchCreateRequest",
     "WatchDeleteResponse",
@@ -1223,4 +1396,5 @@ __all__ = [
     "WatchReorderRequest",
     "WatchUpdateRequest",
     "create_app",
+    "resolve_static_dir",
 ]
