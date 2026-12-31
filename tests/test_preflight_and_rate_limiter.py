@@ -18,6 +18,7 @@ from ynu_course_assistant.engine import (
     SafetyTelemetry,
     run_preflight,
 )
+from ynu_course_assistant.engine.rate_limiter import SERVER_ERROR_MAX_OUTAGE_FAILURES
 from ynu_course_assistant.mock_server import create_mock_ynu_app
 from ynu_course_assistant.protocol import YnuApiClient
 
@@ -395,19 +396,30 @@ def test_rate_limiter_backoff_progression_and_circuit_pause() -> None:
     assert limiter.consecutive_server_errors == 0
     assert limiter.record_rate_limit() == (False, 30.0)
 
-    # Server-error progression: 1st/2nd (False, 0.0), then 30 -> 60 -> (True, 120)
+    # Server-error outage recovery progression (jittered midpoint under deterministic rng):
+    # 1st: (False, 0.0), 2nd: 15.0, 3rd: 30.0, 4th: 60.0, 5th: 90.0, 6th..29th: 120.0, 30th: pause
     assert limiter.record_server_error() == (False, 0.0)
     assert limiter.consecutive_server_errors == 1
-    assert limiter.record_server_error() == (False, 0.0)
+    assert limiter.record_server_error() == (False, 15.0)
     assert limiter.consecutive_server_errors == 2
     assert limiter.record_server_error() == (False, 30.0)
     assert limiter.consecutive_server_errors == 3
     assert limiter.record_server_error() == (False, 60.0)
     assert limiter.consecutive_server_errors == 4
-    assert limiter.record_server_error() == (True, 120.0)
+    assert limiter.record_server_error() == (False, 90.0)
     assert limiter.consecutive_server_errors == 5
-    assert limiter.record_server_error() == (True, 120.0)
+    assert limiter.record_server_error() == (False, 120.0)
     assert limiter.consecutive_server_errors == 6
+    assert limiter.telemetry(recovering=True).safety_level == "recovering"
+
+    for expected in range(7, SERVER_ERROR_MAX_OUTAGE_FAILURES):
+        paused, delay = limiter.record_server_error()
+        assert paused is False
+        assert delay == 120.0
+        assert limiter.consecutive_server_errors == expected
+
+    assert limiter.record_server_error() == (True, 120.0)
+    assert limiter.consecutive_server_errors == SERVER_ERROR_MAX_OUTAGE_FAILURES
 
     # reset_breaker clears both counters
     limiter.reset_breaker()

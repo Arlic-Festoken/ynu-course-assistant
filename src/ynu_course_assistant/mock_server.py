@@ -5,8 +5,9 @@ import secrets
 import struct
 import zlib
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone
 from email.utils import formatdate
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
@@ -369,6 +370,9 @@ class MockYnuState:
         self.ghost_seat_ids: set[str] = set()
         self.next_select_errors: dict[str, str] = {}
         self.rate_limit_remaining: int = 0
+        self.server_error_remaining: int = 0
+        self.server_error_mode: Literal["503", "502_html", "200_html"] = "503"
+        self.portal_closed_status: int | None = None
         self.recorded_requests: list[dict[str, Any]] = []
 
     def release_seat(self, tc_id: str, seats: int = 1) -> bool:
@@ -408,6 +412,42 @@ class MockYnuState:
     def set_rate_limit_responses(self, count: int) -> None:
         """Force the next `count` authenticated requests to return WAF HTTP 403."""
         self.rate_limit_remaining = max(0, count)
+
+    def set_server_error_responses(
+        self,
+        count: int,
+        mode: Literal["503", "502_html", "200_html"] = "503",
+    ) -> None:
+        """Force the next `count` authenticated requests to simulate a portal crash."""
+        self.server_error_remaining = max(0, count)
+        self.server_error_mode = mode
+
+    def set_portal_closed(self, closed: bool, status_code: int = 503) -> None:
+        """Toggle portal maintenance/closed status on index.do for preflight auto-watch tests."""
+        self.portal_closed_status = status_code if closed else None
+
+    def set_active_batch_window(
+        self,
+        *,
+        opens_in_sec: float | None = None,
+        is_open: bool | None = None,
+    ) -> MockBatchRecord | None:
+        """Adjust active batch begin_time relative to current Asia/Shanghai clock."""
+        target = next((b for b in self.batches if b.code == self.active_batch_code), None)
+        if target is None:
+            return None
+        shanghai = timezone(timedelta(hours=8))
+        now_cn = datetime.now(UTC).astimezone(shanghai)
+        if opens_in_sec is not None:
+            begin_dt = now_cn + timedelta(seconds=opens_in_sec)
+            end_dt = begin_dt + timedelta(hours=4)
+            target.begin_time = begin_dt.strftime("%Y-%m-%d %H:%M:%S")
+            target.end_time = end_dt.strftime("%Y-%m-%d %H:%M:%S")
+            target.current_time = now_cn.strftime("%Y-%m-%d %H:%M:%S")
+            target.is_open = opens_in_sec <= 0.0 if is_open is None else is_open
+        elif is_open is not None:
+            target.is_open = is_open
+        return target
 
     def set_next_select_error(self, tc_id: str, msg: str) -> None:
         """Configure a one-shot business rejection message on volunteer.do for `tc_id`."""
@@ -454,6 +494,9 @@ class MockYnuState:
             "active_batch_name": self.active_batch_name,
             "active_session_count": len(self.active_sessions),
             "rate_limit_remaining": self.rate_limit_remaining,
+            "server_error_remaining": self.server_error_remaining,
+            "server_error_mode": self.server_error_mode,
+            "portal_closed_status": self.portal_closed_status,
             "ghost_seat_ids": sorted(self.ghost_seat_ids),
             "next_select_errors": dict(self.next_select_errors),
             "confirmed_batches": [
@@ -514,6 +557,21 @@ class SelectErrorRequest(BaseModel):
     msg: str
 
 
+class ServerErrorRequest(BaseModel):
+    count: int = Field(default=3, ge=0, le=50)
+    mode: Literal["503", "502_html", "200_html"] = "503"
+
+
+class PortalStatusRequest(BaseModel):
+    open: bool = True
+    status_code: int = Field(default=503, ge=400, le=599)
+
+
+class BatchWindowRequest(BaseModel):
+    opens_in_sec: float | None = Field(default=10.0, ge=-3600.0, le=86400.0)
+    is_open: bool | None = None
+
+
 def create_mock_admin_router(state: MockYnuState) -> APIRouter:
     """Create standardized /_mock/* admin control routes for mock & live dev UI."""
     router = APIRouter(prefix="/_mock", tags=["mock-admin"])
@@ -566,6 +624,40 @@ def create_mock_admin_router(state: MockYnuState) -> APIRouter:
             "msg": body.msg,
         }
 
+    @router.post("/server-error")
+    async def mock_server_error(body: ServerErrorRequest) -> dict[str, Any]:
+        state.set_server_error_responses(body.count, mode=body.mode)
+        return {
+            "ok": True,
+            "count": state.server_error_remaining,
+            "mode": state.server_error_mode,
+        }
+
+    @router.post("/portal-status")
+    async def mock_portal_status(body: PortalStatusRequest) -> dict[str, Any]:
+        state.set_portal_closed(not body.open, status_code=body.status_code)
+        return {
+            "ok": True,
+            "open": state.portal_closed_status is None,
+            "status_code": state.portal_closed_status or 200,
+        }
+
+    @router.post("/batch-window")
+    async def mock_batch_window(body: BatchWindowRequest) -> dict[str, Any]:
+        batch = state.set_active_batch_window(
+            opens_in_sec=body.opens_in_sec,
+            is_open=body.is_open,
+        )
+        if batch is None:
+            raise HTTPException(status_code=404, detail="No active batch")
+        return {
+            "ok": True,
+            "batch_code": batch.code,
+            "begin_time": batch.begin_time,
+            "end_time": batch.end_time,
+            "is_open": batch.is_open,
+        }
+
     @router.get("/state")
     async def mock_get_state() -> dict[str, Any]:
         return state.summary()
@@ -604,6 +696,28 @@ def _record_request(
 
 
 def _check_auth_or_rate_limit(state: MockYnuState, request: Request) -> Response | None:
+    if state.server_error_remaining > 0:
+        state.server_error_remaining -= 1
+        if state.server_error_mode == "502_html":
+            return Response(
+                content=(
+                    "<html><head><title>502 Bad Gateway</title></head>"
+                    "<body>nginx</body></html>"
+                ),
+                status_code=502,
+                media_type="text/html",
+            )
+        if state.server_error_mode == "200_html":
+            return Response(
+                content="<html><body><h1>系统维护繁忙，请稍后再试</h1></body></html>",
+                status_code=200,
+                media_type="text/html",
+            )
+        return PlainTextResponse(
+            content="Service Temporarily Unavailable (503)",
+            status_code=503,
+        )
+
     if state.rate_limit_remaining > 0:
         state.rate_limit_remaining -= 1
         return PlainTextResponse(
@@ -733,6 +847,13 @@ def create_mock_ynu_app() -> tuple[FastAPI, MockYnuState]:
     @app.get(f"{XSXK_PATH_PREFIX}/*default/index.do")
     async def index_page(request: Request) -> Response:
         _record_request(state, request)
+        if state.portal_closed_status is not None:
+            return Response(
+                content="<html><body>选课系统暂未开放或正在维护</body></html>",
+                status_code=state.portal_closed_status,
+                media_type="text/html",
+                headers={"Date": formatdate(usegmt=True)},
+            )
         jsessionid = request.cookies.get("JSESSIONID") or f"MOCKJS-{secrets.token_hex(6)}"
         resp = Response(
             content="<html><body>YNU Mock XSXK</body></html>",

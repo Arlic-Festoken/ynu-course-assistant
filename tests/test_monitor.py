@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -22,7 +22,9 @@ from ynu_course_assistant.engine import (
     SessionManager,
     SessionSnapshot,
     SessionState,
+    parse_batch_datetime,
 )
+from ynu_course_assistant.engine.rate_limiter import SERVER_ERROR_MAX_OUTAGE_FAILURES
 from ynu_course_assistant.mock_server import (
     MockCourseRecord,
     MockYnuState,
@@ -796,7 +798,9 @@ async def test_monitor_pauses_on_confirmed_401_and_on_403_circuit_breaker(
         await stale_monitor.shutdown()
         client.query_courses = orig_query  # type: ignore[method-assign]
 
-        # 5. 5xx UpstreamHttpError circuit breaker pauses after 5 consecutive failures
+        # 5. 5xx UpstreamHttpError enters WAITING_UPSTREAM low-frequency auto-recovery
+        #    (never prematurely kills monitoring on a 5-failure campus crash), auto-recovers
+        #    on healthy response, and only hard-pauses at SERVER_ERROR_MAX_OUTAGE_FAILURES.
         async def _always_502(
             creds: AuthContext,
             *,
@@ -812,14 +816,31 @@ async def test_monitor_pauses_on_confirmed_401_and_on_403_circuit_breaker(
 
         client.query_courses = _always_502  # type: ignore[method-assign]
         clock.sleeps.clear()
-        for expected_count in range(1, 5):
+        for expected_count in range(1, 6):
             await monitor.run_one_cycle()
             assert rate_limiter.consecutive_server_errors == expected_count
-        assert 30.0 in clock.sleeps
-        assert 60.0 in clock.sleeps
+        rec_snap = monitor.snapshot()
+        assert rec_snap.state == MonitorState.WAITING_UPSTREAM
+        assert rec_snap.safety is not None
+        assert rec_snap.safety.safety_level == "recovering"
+        assert session_manager.snapshot().state == SessionState.ACTIVE
+        assert any(12.0 <= s <= 18.0 for s in clock.sleeps)
+        assert any(25.0 <= s <= 35.0 for s in clock.sleeps)
 
+        # Once upstream recovers, monitor seamlessly returns to RUNNING & emits upstream_recovered
+        rec_sub = bus.subscribe()
+        client.query_courses = orig_query  # type: ignore[method-assign]
         await monitor.run_one_cycle()
-        assert rate_limiter.consecutive_server_errors == 5
+        rec_events = await _drain_sub(rec_sub)
+        assert rate_limiter.consecutive_server_errors == 0
+        assert monitor.snapshot().state == MonitorState.RUNNING
+        assert any(ev.type == "upstream_recovered" for ev in rec_events)
+
+        # Sustained outage reaching SERVER_ERROR_MAX_OUTAGE_FAILURES pauses gracefully
+        client.query_courses = _always_502  # type: ignore[method-assign]
+        for _ in range(SERVER_ERROR_MAX_OUTAGE_FAILURES):
+            await monitor.run_one_cycle()
+        assert rate_limiter.consecutive_server_errors == SERVER_ERROR_MAX_OUTAGE_FAILURES
         assert monitor.snapshot().state == MonitorState.PAUSED_RATE_LIMITED
     finally:
         await monitor.shutdown()
@@ -1346,6 +1367,238 @@ async def test_transient_full_phrases_negative_success_delayed_verify_and_is_ful
         assert rec_delayed is not None
         assert rec_delayed.status == WatchStatus.CONFIRMED
         assert rec_delayed.confirmed_at is not None
+        assert monitor.snapshot().state == MonitorState.IDLE
+    finally:
+        await monitor.shutdown()
+        bus.close()
+        await client.aclose()
+
+
+async def test_monitor_window_standby_auto_opens_on_server_clock_and_skip_wait(
+    app_config: AppConfig,
+    state_db: StateDB,
+    session_store: SessionStore,
+) -> None:
+    # 1. Verify YNU datetime parsing (Asia/Shanghai naive, ISO8601 UTC, invalid)
+    cn_dt = parse_batch_datetime("2026-09-01 12:00:00")
+    assert cn_dt is not None
+    assert cn_dt.tzinfo == UTC
+    assert (cn_dt.year, cn_dt.month, cn_dt.day, cn_dt.hour) == (2026, 9, 1, 4)
+    assert parse_batch_datetime("2026-09-01T12:00:00Z") is not None
+    assert parse_batch_datetime("not-a-timestamp") is None
+
+    # 2. Future batch begin_time -> WAITING_WINDOW (zero course queries while waiting)
+    #    -> advances virtual UTC clock -> emits window_opened -> grabs & confirms!
+    virtual_utc = datetime(2026, 9, 1, 3, 59, 0, tzinfo=UTC)  # 11:59:00 CST (60s before 12:00)
+    sleeps: list[float] = []
+
+    async def advancing_sleeper(delay: float) -> None:
+        nonlocal virtual_utc
+        sleeps.append(delay)
+        virtual_utc += timedelta(seconds=delay)
+        await asyncio.sleep(0)
+
+    clock = FakeClock()
+    mock_app, mock_state = create_mock_ynu_app()
+    client = YnuApiClient(
+        base_url="https://xk.ynu.edu.cn",
+        transport=httpx.ASGITransport(app=mock_app),
+    )
+    bus = EventBus()
+    rate_limiter = RateLimiter(
+        poll_interval_min_sec=5.0,
+        poll_interval_max_sec=6.0,
+        min_request_gap_sec=2.0,
+        clock=clock,
+        sleeper=clock.sleep,
+    )
+    session_manager = SessionManager(
+        app_config,
+        client,
+        session_store,
+        state_db,
+        bus,
+        clock=clock,
+    )
+    monitor = CourseMonitor(
+        app_config,
+        state_db,
+        client,
+        session_manager,
+        rate_limiter,
+        bus,
+        sleeper=advancing_sleeper,
+        clock=clock,
+        utc_now=lambda: virtual_utc,
+    )
+    try:
+        # Configure ROUND2 begin_time = 2026-09-01 12:00:00 CST (60s ahead of virtual_utc)
+        round2 = next(b for b in mock_state.batches if b.code == "2026-2027-1-ROUND2")
+        round2.begin_time = "2026-09-01 12:00:00"
+
+        snap = await _login(session_manager)
+        # Simulate +5000ms server clock offset AFTER login -> 55s remaining on server clock
+        client._clock_offset_ms = 5000
+        mock_state.release_seat("TC_TJKC_001", seats=1)
+        item = state_db.upsert_watch_item(
+            batch_code=snap.batch_code,
+            teaching_class_id="TC_TJKC_001",
+            course_number="CS101",
+            course_name="数据结构与算法",
+            teacher_name="张伟",
+            course_type_code="TJKC",
+        )
+        sub = bus.subscribe()
+        started = await monitor.start()
+        assert started.state == MonitorState.WAITING_WINDOW
+        assert started.window_opens_at == "2026-09-01T04:00:00+00:00"
+
+        # Wait for the monitor loop to sleep through 55s (chunked 30s + 25s), open, and confirm
+        for _ in range(100):
+            rec = state_db.get_watch_item(item.id)
+            if rec is not None and rec.status == WatchStatus.CONFIRMED:
+                break
+            await asyncio.sleep(0.01)
+
+        rec_final = state_db.get_watch_item(item.id)
+        assert rec_final is not None
+        assert rec_final.status == WatchStatus.CONFIRMED
+        assert sum(sleeps) == pytest.approx(55.0)
+        events = await _drain_sub(sub)
+        assert any(ev.type == "window_opened" for ev in events)
+        assert any(ev.type == "course_confirmed" for ev in events)
+
+        # 3. Explicit scheduled_start_at can be skipped immediately via ignore_window_wait=True
+        mock_state.release_seat("TC_XGXK_001", seats=1)
+        item2 = state_db.upsert_watch_item(
+            batch_code=snap.batch_code,
+            teaching_class_id="TC_XGXK_001",
+            course_number="GE101",
+            course_name="云南民族文化赏析",
+            teacher_name="周琳",
+            course_type_code="XGXK",
+        )
+        slow_gate = asyncio.Event()
+
+        async def _blocking_sleeper(_delay: float) -> None:
+            await slow_gate.wait()
+
+        monitor._sleeper = _blocking_sleeper
+        future_target = virtual_utc + timedelta(minutes=30)
+        wait_snap = await monitor.start(
+            scheduled_start_at=future_target,
+            auto_wait_batch_open=False,
+        )
+        assert wait_snap.state == MonitorState.WAITING_WINDOW
+        assert wait_snap.window_opens_at is not None
+
+        skip_snap = await monitor.start(ignore_window_wait=True)
+        assert skip_snap.state == MonitorState.RUNNING
+        assert skip_snap.window_opens_at is None
+        for _ in range(100):
+            rec2 = state_db.get_watch_item(item2.id)
+            if rec2 is not None and rec2.status == WatchStatus.CONFIRMED:
+                break
+            await asyncio.sleep(0.01)
+        rec2_final = state_db.get_watch_item(item2.id)
+        assert rec2_final is not None
+        assert rec2_final.status == WatchStatus.CONFIRMED
+    finally:
+        await monitor.shutdown()
+        bus.close()
+        await client.aclose()
+
+
+async def test_monitor_window_not_open_closed_and_crash_post_timeout_verify(
+    app_config: AppConfig,
+    state_db: StateDB,
+    session_store: SessionStore,
+) -> None:
+    client, mock_state, bus, session_manager, rate_limiter, monitor, clock = await _build_stack(
+        app_config,
+        state_db,
+        session_store,
+    )
+    try:
+        snap = await _login(session_manager)
+        batch_code = snap.batch_code
+        mock_state.release_seat("TC_TJKC_001", seats=1)
+        item = state_db.upsert_watch_item(
+            batch_code=batch_code,
+            teaching_class_id="TC_TJKC_001",
+            course_number="CS101",
+            course_name="数据结构与算法",
+            teacher_name="张伟",
+            course_type_code="TJKC",
+        )
+
+        # 1. "未到选课时间" keeps WATCHING (never BLOCKED) and backs off 45s politely
+        mock_state.set_next_select_error("TC_TJKC_001", "未到选课时间，暂不可选")
+        clock.sleeps.clear()
+        await monitor.run_one_cycle()
+        rec_wait = state_db.get_watch_item(item.id)
+        assert rec_wait is not None
+        assert rec_wait.status == WatchStatus.WATCHING
+        assert "低频守候" in rec_wait.last_message
+        assert 45.0 in clock.sleeps
+
+        # 2. "本轮选课已结束" preserves watch list and pauses monitor cleanly
+        mock_state.set_next_select_error("TC_TJKC_001", "本轮选课已结束")
+        await monitor.run_one_cycle()
+        rec_closed = state_db.get_watch_item(item.id)
+        assert rec_closed is not None
+        assert rec_closed.status == WatchStatus.WATCHING
+        assert monitor.snapshot().state == MonitorState.PAUSED_MANUAL
+        assert "选课时间已结束" in monitor.snapshot().pause_reason
+
+        # 3. Real crash sequence: 503 -> 502 HTML -> 200 Tomcat HTML -> auto-recover ->
+        #    POST volunteer.do timeout after upstream accepted -> courseResult.do confirms!
+        rate_limiter.reset_breaker()
+        mock_state.set_server_error_responses(1, mode="503")
+        await monitor.run_one_cycle()
+        assert rate_limiter.consecutive_server_errors == 1
+
+        mock_state.set_server_error_responses(1, mode="502_html")
+        await monitor.run_one_cycle()
+        assert rate_limiter.consecutive_server_errors == 2
+        assert monitor.snapshot().state == MonitorState.WAITING_UPSTREAM
+
+        mock_state.set_server_error_responses(1, mode="200_html")
+        await monitor.run_one_cycle()
+        assert rate_limiter.consecutive_server_errors == 3
+        assert monitor.snapshot().state == MonitorState.WAITING_UPSTREAM
+        assert session_manager.snapshot().state == SessionState.ACTIVE
+
+        # Next attempt: query succeeds (auto-recovers!), then volunteer.do enrolls on server
+        # but raises a transport timeout (status_code=None) -> verify via courseResult.do confirms!
+        orig_submit = client.submit_selection
+
+        async def _submit_then_timeout(
+            creds: AuthContext,
+            *,
+            student_code: str,
+            campus: str,
+            batch_code: str,
+            teaching_class_id: str,
+            course_type: CourseType,
+        ) -> tuple[str, str]:
+            await orig_submit(
+                creds,
+                student_code=student_code,
+                campus=campus,
+                batch_code=batch_code,
+                teaching_class_id=teaching_class_id,
+                course_type=course_type,
+            )
+            raise UpstreamHttpError(status_code=None, detail="ReadTimeout after POST")
+
+        client.submit_selection = _submit_then_timeout  # type: ignore[method-assign]
+        await monitor.run_one_cycle()
+
+        rec_confirmed = state_db.get_watch_item(item.id)
+        assert rec_confirmed is not None
+        assert rec_confirmed.status == WatchStatus.CONFIRMED
+        assert rate_limiter.consecutive_server_errors == 0
         assert monitor.snapshot().state == MonitorState.IDLE
     finally:
         await monitor.shutdown()

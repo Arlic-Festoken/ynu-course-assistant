@@ -5,7 +5,7 @@ import logging
 import math
 import time
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from enum import Enum, StrEnum
 from typing import Any
 
@@ -46,6 +46,24 @@ TRANSIENT_REJECTION_KEYWORDS: tuple[str, ...] = (
     "人数已满",
 )
 
+WINDOW_NOT_OPEN_KEYWORDS: tuple[str, ...] = (
+    "未到选课时间",
+    "不在选课时间",
+    "选课尚未开始",
+    "选课未开始",
+    "尚未开放",
+    "未开放选课",
+    "非选课时间",
+)
+
+WINDOW_CLOSED_KEYWORDS: tuple[str, ...] = (
+    "选课已结束",
+    "选课时间已过",
+    "已过选课时间",
+    "选课已关闭",
+    "非选课阶段",
+)
+
 PERMANENT_REJECTION_KEYWORDS: tuple[str, ...] = (
     "学分",
     "冲突",
@@ -64,17 +82,55 @@ _NEGATIVE_SUCCESS_PHRASES: tuple[str, ...] = (
     "不成功",
 )
 
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
+_WINDOW_NOT_OPEN_BACKOFF_SEC: float = 45.0
+_WINDOW_SLEEP_CHUNK_SEC: float = 30.0
+
 _IDLE_REASON_ALL_DONE = "所有目标课程已处理完成"
 _PAUSE_REASON_AUTH_EXPIRED = "登录会话已过期，请重新输入验证码登录"
 _PAUSE_REASON_RATE_LIMITED = (
     "教务系统返回限流/拒访，已自动暂停保护账号，请稍后手动恢复或调大轮询间隔"
 )
-_PAUSE_REASON_SERVER_ERROR = "教务系统连续返回服务端异常，已自动暂停保护账号，请稍后手动恢复"
+_PAUSE_REASON_SERVER_ERROR = (
+    "教务系统持续异常超过最大自动重连次数，已自动暂停，待网站恢复后点击恢复监控"
+)
+_PAUSE_REASON_WINDOW_CLOSED = "当前轮次选课时间已结束，监控已自动暂停"
 _GHOST_SEAT_MESSAGE = "提交后核实未出现在已选列表，继续监控"
 
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def parse_batch_datetime(raw: str | None) -> datetime | None:
+    """Parse YNU batch begin/end timestamps (ISO8601 or Asia/Shanghai local) to UTC."""
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z"):
+        cleaned = f"{cleaned[:-1]}+00:00"
+    parsed: datetime | None = None
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        for fmt in (
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d %H:%M",
+            "%Y/%m/%d %H:%M:%S",
+            "%Y/%m/%d %H:%M",
+        ):
+            try:
+                parsed = datetime.strptime(cleaned, fmt)
+                break
+            except ValueError:
+                continue
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=_SHANGHAI_TZ)
+    return parsed.astimezone(UTC)
 
 
 def _is_tentative_success(code: str, msg: str) -> bool:
@@ -87,10 +143,20 @@ def _is_transient_full_rejection(msg: str) -> bool:
     return any(keyword in msg for keyword in TRANSIENT_REJECTION_KEYWORDS)
 
 
+def _is_window_not_open_message(msg: str) -> bool:
+    return any(keyword in msg for keyword in WINDOW_NOT_OPEN_KEYWORDS)
+
+
+def _is_window_closed_message(msg: str) -> bool:
+    return any(keyword in msg for keyword in WINDOW_CLOSED_KEYWORDS)
+
+
 def _is_permanent_rejection(code: str, msg: str) -> bool:
     if _is_tentative_success(code, msg):
         return False
     if _is_transient_full_rejection(msg):
+        return False
+    if _is_window_not_open_message(msg) or _is_window_closed_message(msg):
         return False
     return any(keyword in msg for keyword in PERMANENT_REJECTION_KEYWORDS)
 
@@ -100,9 +166,20 @@ class MonitorState(StrEnum):
 
     IDLE = "IDLE"
     RUNNING = "RUNNING"
+    WAITING_WINDOW = "WAITING_WINDOW"
+    WAITING_UPSTREAM = "WAITING_UPSTREAM"
     PAUSED_AUTH_EXPIRED = "PAUSED_AUTH_EXPIRED"
     PAUSED_RATE_LIMITED = "PAUSED_RATE_LIMITED"
     PAUSED_MANUAL = "PAUSED_MANUAL"
+
+
+_ACTIVE_LOOP_STATES: frozenset[MonitorState] = frozenset(
+    {
+        MonitorState.RUNNING,
+        MonitorState.WAITING_WINDOW,
+        MonitorState.WAITING_UPSTREAM,
+    }
+)
 
 
 class MonitorStartError(Exception):
@@ -120,7 +197,10 @@ class MonitorSnapshot(BaseModel):
     confirmed_count: int
     cycles_completed: int
     next_poll_in_sec: float | None
+    next_poll_at: str | None = None
     backoff_until: str | None
+    window_opens_at: str | None = None
+    upstream_error_streak: int = 0
     safety: SafetyTelemetry | None = None
 
 
@@ -147,6 +227,7 @@ class CourseMonitor:
         max_query_pages: int = 3,
         sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
+        utc_now: Callable[[], datetime] | None = None,
     ) -> None:
         if verify_max_attempts < 1:
             raise ValueError(f"verify_max_attempts must be >= 1, got {verify_max_attempts}")
@@ -168,12 +249,16 @@ class CourseMonitor:
         self._max_query_pages = max_query_pages
         self._sleeper = sleeper
         self._clock = clock
+        self._utc_now = utc_now or (lambda: datetime.now(UTC))
 
         self._state: MonitorState = MonitorState.IDLE
         self._pause_reason: str = ""
         self._cycles_completed: int = 0
         self._next_poll_deadline: float | None = None
+        self._next_poll_at: str | None = None
         self._backoff_until: str | None = None
+        self._window_target_utc: datetime | None = None
+        self._window_opens_at: str | None = None
 
         self._cancel_event: asyncio.Event = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
@@ -229,9 +314,13 @@ class CourseMonitor:
             confirmed_count=confirmed_count,
             cycles_completed=self._cycles_completed,
             next_poll_in_sec=next_poll_in_sec,
+            next_poll_at=self._next_poll_at,
             backoff_until=self._backoff_until,
+            window_opens_at=self._window_opens_at,
+            upstream_error_streak=self._rate_limiter.consecutive_server_errors,
             safety=self._rate_limiter.telemetry(
                 paused=self._state == MonitorState.PAUSED_RATE_LIMITED,
+                recovering=self._state == MonitorState.WAITING_UPSTREAM,
             ),
         )
 
@@ -249,11 +338,56 @@ class CourseMonitor:
                 record.model_dump(mode="json"),
             )
 
+    def _clear_timing_fields(self) -> None:
+        self._next_poll_deadline = None
+        self._next_poll_at = None
+        self._backoff_until = None
+        self._window_target_utc = None
+        self._window_opens_at = None
+
+    def _server_now_utc(self) -> datetime:
+        offset_ms = getattr(self._client, "clock_offset_ms", 0)
+        return self._utc_now() + timedelta(milliseconds=int(offset_ms))
+
+    def _resolve_window_target(
+        self,
+        session_snap: SessionSnapshot,
+        *,
+        scheduled_start_at: datetime | None,
+        auto_wait_batch_open: bool,
+        ignore_window_wait: bool,
+    ) -> datetime | None:
+        if ignore_window_wait:
+            return None
+        now_server = self._server_now_utc()
+        if scheduled_start_at is not None:
+            target = (
+                scheduled_start_at.replace(tzinfo=_SHANGHAI_TZ)
+                if scheduled_start_at.tzinfo is None
+                else scheduled_start_at
+            ).astimezone(UTC)
+            if (target - now_server).total_seconds() > 1.0:
+                return target
+            return None
+
+        if not auto_wait_batch_open:
+            return None
+
+        active_batch = next(
+            (b for b in session_snap.available_batches if b.code == session_snap.batch_code),
+            None,
+        )
+        if active_batch is None:
+            return None
+        parsed_begin = parse_batch_datetime(active_batch.begin_time)
+        if parsed_begin is not None and (parsed_begin - now_server).total_seconds() > 1.0:
+            return parsed_begin
+        return None
+
     def _transition_to_idle(self, reason: str) -> None:
         already_same = self._state == MonitorState.IDLE and self._pause_reason == reason
         self._cancel_event.set()
-        self._next_poll_deadline = None
-        self._backoff_until = None
+        self._clear_timing_fields()
         self._state = MonitorState.IDLE
         self._pause_reason = reason
         if already_same:
@@ -268,8 +402,7 @@ class CourseMonitor:
     def _transition_to_paused_auth_expired(self, *, detail: str = "") -> None:
         already_paused = self._state == MonitorState.PAUSED_AUTH_EXPIRED
         self._cancel_event.set()
-        self._next_poll_deadline = None
-        self._backoff_until = None
+        self._clear_timing_fields()
         if already_paused:
             return
         self._state = MonitorState.PAUSED_AUTH_EXPIRED
@@ -293,8 +426,7 @@ class CourseMonitor:
             self._state == MonitorState.PAUSED_RATE_LIMITED and self._pause_reason == reason
         )
         self._cancel_event.set()
-        self._next_poll_deadline = None
-        self._backoff_until = None
+        self._clear_timing_fields()
         self._state = MonitorState.PAUSED_RATE_LIMITED
         self._pause_reason = reason
         if already_paused:
@@ -307,9 +439,32 @@ class CourseMonitor:
         )
         self._emit_monitor_updated()
 
+    def _transition_to_paused_manual(
+        self,
+        reason: str,
+        *,
+        event_type: str = "monitor_paused",
+        level: str = "INFO",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        already_same = self._state == MonitorState.PAUSED_MANUAL and self._pause_reason == reason
+        self._cancel_event.set()
+        self._clear_timing_fields()
+        self._state = MonitorState.PAUSED_MANUAL
+        self._pause_reason = reason
+        if already_same:
+            return
+        self._db.append_log(
+            level=level,
+            event_type=event_type,
+            message=reason,
+            details=details or {},
+        )
+        self._emit_monitor_updated()
+
     async def _on_session_expired(self) -> None:
-        """Immediately pause a RUNNING monitor when SessionManager confirms expiry."""
-        if self._state != MonitorState.RUNNING:
+        """Immediately pause any active monitor loop when SessionManager confirms expiry."""
+        if self._state not in _ACTIVE_LOOP_STATES:
             return
         # Never await self._loop_task here: this callback may execute inside _loop_task
         # or from the background heartbeat task. Signaling _cancel_event unblocks the loop.
@@ -360,13 +515,20 @@ class CourseMonitor:
         except Exception:
             logger.exception("CourseMonitor loop exited unexpectedly while stopping")
 
-    async def start(self) -> MonitorSnapshot:
-        """Validate session & active watch items, reset breaker, and start background loop."""
+    async def start(
+        self,
+        *,
+        scheduled_start_at: datetime | None = None,
+        auto_wait_batch_open: bool = True,
+        ignore_window_wait: bool = False,
+    ) -> MonitorSnapshot:
+        """Validate session & watch items, reset breaker, and start monitoring or window standby."""
         async with self._lifecycle_lock:
+            has_live_task = self._loop_task is not None and not self._loop_task.done()
             if (
                 self._state == MonitorState.RUNNING
-                and self._loop_task is not None
-                and not self._loop_task.done()
+                and has_live_task
+                and scheduled_start_at is None
             ):
                 self._validate_start_preconditions()
                 return self.snapshot()
@@ -380,23 +542,48 @@ class CourseMonitor:
 
             self._rate_limiter.reset_breaker()
             self._cancel_event.clear()
-            self._state = MonitorState.RUNNING
-            self._pause_reason = ""
-            self._next_poll_deadline = None
-            self._backoff_until = None
+            self._clear_timing_fields()
+
+            window_target = self._resolve_window_target(
+                session_snap,
+                scheduled_start_at=scheduled_start_at,
+                auto_wait_batch_open=auto_wait_batch_open,
+                ignore_window_wait=ignore_window_wait,
+            )
+
+            if window_target is not None:
+                self._state = MonitorState.WAITING_WINDOW
+                self._window_target_utc = window_target
+                self._window_opens_at = window_target.isoformat()
+                local_label = window_target.astimezone(_SHANGHAI_TZ).strftime("%m-%d %H:%M:%S")
+                self._pause_reason = f"等待选课窗口开放（预计 {local_label} 自动开抢）"
+                self._db.append_log(
+                    level="INFO",
+                    event_type="monitor_waiting_window",
+                    message=self._pause_reason,
+                    details={
+                        "batch_code": session_snap.batch_code,
+                        "active_watch_count": active_count,
+                        "window_opens_at": self._window_opens_at,
+                        "clock_offset_ms": getattr(self._client, "clock_offset_ms", 0),
+                    },
+                )
+            else:
+                self._state = MonitorState.RUNNING
+                self._pause_reason = ""
+                self._db.append_log(
+                    level="INFO",
+                    event_type="monitor_started",
+                    message="已启动课程余量监控",
+                    details={
+                        "batch_code": session_snap.batch_code,
+                        "active_watch_count": active_count,
+                    },
+                )
+
             self._loop_task = asyncio.create_task(
                 self._monitor_loop(),
                 name="ynu-course-monitor",
-            )
-
-            self._db.append_log(
-                level="INFO",
-                event_type="monitor_started",
-                message="已启动课程余量监控",
-                details={
-                    "batch_code": session_snap.batch_code,
-                    "active_watch_count": active_count,
-                },
             )
             self._emit_monitor_updated()
             return self.snapshot()
@@ -406,8 +593,7 @@ class CourseMonitor:
         async with self._lifecycle_lock:
             self._cancel_event.set()
             await self._await_existing_loop_task()
-            self._next_poll_deadline = None
-            self._backoff_until = None
+            self._clear_timing_fields()
 
             if self._state != MonitorState.IDLE:
                 self._state = MonitorState.PAUSED_MANUAL
@@ -429,11 +615,33 @@ class CourseMonitor:
         async with self._lifecycle_lock:
             self._cancel_event.set()
             await self._await_existing_loop_task()
-            self._next_poll_deadline = None
-            self._backoff_until = None
-            if self._state == MonitorState.RUNNING:
+            self._clear_timing_fields()
+            if self._state in _ACTIVE_LOOP_STATES:
                 self._state = MonitorState.IDLE
                 self._pause_reason = ""
+
+    def _record_upstream_healthy(self) -> None:
+        if self._cancel_event.is_set():
+            return
+        was_recovering = self._state == MonitorState.WAITING_UPSTREAM
+        prior_errors = self._rate_limiter.consecutive_server_errors
+        self._rate_limiter.record_success()
+        self._session_manager.mark_activity()
+        if was_recovering:
+            self._state = MonitorState.RUNNING
+            self._pause_reason = ""
+            self._backoff_until = None
+            self._db.append_log(
+                level="INFO",
+                event_type="upstream_recovered",
+                message="教务系统已恢复正常响应，已自动切回正常监控节奏",
+                details={"prior_consecutive_errors": prior_errors},
+            )
+            self._event_bus.publish_event(
+                "upstream_recovered",
+                {"prior_consecutive_errors": prior_errors},
+            )
+            self._emit_monitor_updated()
 
     async def _paced_query_courses(
         self,
@@ -458,9 +666,7 @@ class CourseMonitor:
             page_number=page_number,
             page_size=page_size,
         )
-        if not self._cancel_event.is_set():
-            self._rate_limiter.record_success()
-            self._session_manager.mark_activity()
+        self._record_upstream_healthy()
         return page
 
     async def _paced_submit_selection(
@@ -482,9 +688,7 @@ class CourseMonitor:
             teaching_class_id=teaching_class_id,
             course_type=course_type,
         )
-        if not self._cancel_event.is_set():
-            self._rate_limiter.record_success()
-            self._session_manager.mark_activity()
+        self._record_upstream_healthy()
         return result
 
     async def _paced_list_selected_courses(
@@ -500,23 +704,22 @@ class CourseMonitor:
             student_code=student_code,
             batch_code=batch_code,
         )
-        if not self._cancel_event.is_set():
-            self._rate_limiter.record_success()
-            self._session_manager.mark_activity()
+        self._record_upstream_healthy()
         return selected
 
     async def _sleep_backoff(self, backoff_sec: float) -> _CycleOutcome:
         if self._cancel_event.is_set():
             return _CycleOutcome.STOPPED
-        self._backoff_until = (
-            datetime.now(UTC) + timedelta(seconds=backoff_sec)
-        ).isoformat()
+        until_iso = (datetime.now(UTC) + timedelta(seconds=backoff_sec)).isoformat()
+        self._backoff_until = until_iso
+        self._next_poll_at = until_iso
         self._next_poll_deadline = self._clock() + backoff_sec
         self._emit_monitor_updated()
         try:
             slept = await self._cancellable_sleep(backoff_sec, self._cancel_event)
         finally:
             self._backoff_until = None
+            self._next_poll_at = None
             self._next_poll_deadline = None
 
         if not slept or self._cancel_event.is_set():
@@ -582,13 +785,32 @@ class CourseMonitor:
     async def _handle_server_error(self, exc: YnuProtocolError) -> _CycleOutcome:
         if self._cancel_event.is_set():
             return _CycleOutcome.STOPPED
+        err_text = str(exc)
+        if _is_window_closed_message(err_text):
+            self._transition_to_paused_manual(
+                _PAUSE_REASON_WINDOW_CLOSED,
+                event_type="window_closed",
+                level="WARN",
+                details={"detail": err_text},
+            )
+            return _CycleOutcome.STOPPED
+        if _is_window_not_open_message(err_text):
+            self._db.append_log(
+                level="WARN",
+                event_type="window_not_open",
+                message=f"选课窗口暂未开放，{_WINDOW_NOT_OPEN_BACKOFF_SEC:.0f} 秒后再次低频检查",
+                details={"detail": err_text},
+            )
+            return await self._sleep_backoff(_WINDOW_NOT_OPEN_BACKOFF_SEC)
+
         should_pause, backoff_sec = self._rate_limiter.record_server_error()
         status_code = exc.status_code if isinstance(exc, UpstreamHttpError) else None
+        streak = self._rate_limiter.consecutive_server_errors
         details: dict[str, Any] = {
             "error_type": type(exc).__name__,
             "status_code": status_code,
-            "detail": str(exc),
-            "consecutive_server_errors": self._rate_limiter.consecutive_server_errors,
+            "detail": err_text,
+            "consecutive_server_errors": streak,
             "backoff_sec": backoff_sec,
         }
         if should_pause:
@@ -600,10 +822,14 @@ class CourseMonitor:
             return _CycleOutcome.STOPPED
 
         if backoff_sec > 0.0:
+            self._state = MonitorState.WAITING_UPSTREAM
+            self._pause_reason = (
+                f"教务系统波动/崩溃（连续 {streak} 次），{backoff_sec:.0f} 秒后低频自动重连"
+            )
             self._db.append_log(
                 level="WARN",
-                event_type="upstream_server_error_backoff",
-                message=f"教务系统连续返回异常，退避 {backoff_sec:.0f} 秒",
+                event_type="upstream_outage_recovering",
+                message=self._pause_reason,
                 details=details,
             )
             return await self._sleep_backoff(backoff_sec)
@@ -885,6 +1111,46 @@ class CourseMonitor:
             self._emit_watch_updated(item.id)
             return self._check_all_done(fallback_batch_code=active_batch_code)
 
+        if _is_window_closed_message(msg):
+            self._db.update_watch_status(
+                item.id,
+                WatchStatus.WATCHING,
+                message=msg,
+                remain=course.remain,
+                capacity=course.capacity,
+            )
+            self._emit_watch_updated(item.id)
+            self._transition_to_paused_manual(
+                _PAUSE_REASON_WINDOW_CLOSED,
+                event_type="window_closed",
+                level="WARN",
+                details={
+                    "watch_item_id": item.id,
+                    "teaching_class_id": item.teaching_class_id,
+                    "msg": msg,
+                },
+            )
+            return _CycleOutcome.STOPPED
+
+        if _is_window_not_open_message(msg):
+            wait_msg = f"{msg}（低频守候中）"
+            self._db.update_watch_status(
+                item.id,
+                WatchStatus.WATCHING,
+                message=wait_msg,
+                remain=course.remain,
+                capacity=course.capacity,
+            )
+            self._db.append_log(
+                level="WARN",
+                event_type="window_not_open",
+                message=f"选课窗口尚未开放：{msg}，{_WINDOW_NOT_OPEN_BACKOFF_SEC:.0f} 秒后重试",
+                teaching_class_id=item.teaching_class_id,
+                details={"watch_item_id": item.id, "msg": msg},
+            )
+            self._emit_watch_updated(item.id)
+            return await self._sleep_backoff(_WINDOW_NOT_OPEN_BACKOFF_SEC)
+
         # Transient full / busy rejection: log INFO and keep WATCHING for next cycle.
         transient_msg = msg or "名额已满"
         prev_msg = item.last_message
@@ -1117,14 +1383,53 @@ class CourseMonitor:
             return _CycleOutcome.STOPPED
         return _CycleOutcome.COMPLETED
 
+    async def _wait_for_window_open(self) -> bool:
+        """Sleep politely without issuing course queries until server clock reaches window start."""
+        while (
+            not self._cancel_event.is_set()
+            and self._state == MonitorState.WAITING_WINDOW
+            and self._window_target_utc is not None
+        ):
+            remaining = (self._window_target_utc - self._server_now_utc()).total_seconds()
+            if remaining <= 0.0:
+                break
+            chunk = min(remaining, _WINDOW_SLEEP_CHUNK_SEC)
+            slept = await self._cancellable_sleep(chunk, self._cancel_event)
+            if not slept:
+                return False
+
+        if self._cancel_event.is_set() or self._state != MonitorState.WAITING_WINDOW:
+            return False
+
+        self._window_target_utc = None
+        self._window_opens_at = None
+        self._state = MonitorState.RUNNING
+        self._pause_reason = ""
+        self._db.append_log(
+            level="INFO",
+            event_type="window_opened",
+            message="已到达选课开放时间，自动开始礼貌监控余量",
+        )
+        self._event_bus.publish_event("window_opened", {"state": MonitorState.RUNNING.value})
+        self._emit_monitor_updated()
+        return True
+
     async def _monitor_loop(self) -> None:
         try:
-            while not self._cancel_event.is_set() and self._state == MonitorState.RUNNING:
+            if self._state == MonitorState.WAITING_WINDOW:
+                opened = await self._wait_for_window_open()
+                if not opened:
+                    return
+
+            while not self._cancel_event.is_set() and self._state in {
+                MonitorState.RUNNING,
+                MonitorState.WAITING_UPSTREAM,
+            }:
                 outcome = await self._run_one_cycle_internal()
                 if (
                     outcome == _CycleOutcome.STOPPED
                     or self._cancel_event.is_set()
-                    or self._state != MonitorState.RUNNING
+                    or self._state not in {MonitorState.RUNNING, MonitorState.WAITING_UPSTREAM}
                 ):
                     break
                 if outcome == _CycleOutcome.BACKED_OFF:
@@ -1132,22 +1437,25 @@ class CourseMonitor:
 
                 delay_sec = self._rate_limiter.next_cycle_delay()
                 self._next_poll_deadline = self._clock() + delay_sec
+                self._next_poll_at = (
+                    datetime.now(UTC) + timedelta(seconds=delay_sec)
+                ).isoformat()
                 self._emit_monitor_updated()
                 try:
                     slept = await self._cancellable_sleep(delay_sec, self._cancel_event)
                 finally:
                     self._next_poll_deadline = None
+                    self._next_poll_at = None
                 if not slept:
                     break
         except asyncio.CancelledError:
             return
         except Exception:
             logger.exception("Unhandled error in CourseMonitor background loop")
-            if self._state == MonitorState.RUNNING:
+            if self._state in _ACTIVE_LOOP_STATES:
                 self._state = MonitorState.PAUSED_MANUAL
                 self._pause_reason = "监控循环发生未预期错误，已自动暂停"
-                self._next_poll_deadline = None
-                self._backoff_until = None
+                self._clear_timing_fields()
                 try:
                     self._db.append_log(
                         level="ERROR",
@@ -1159,6 +1467,7 @@ class CourseMonitor:
                 self._emit_monitor_updated()
         finally:
             self._next_poll_deadline = None
+            self._next_poll_at = None
             self._backoff_until = None
 
 
@@ -1170,4 +1479,7 @@ __all__ = [
     "MonitorState",
     "PERMANENT_REJECTION_KEYWORDS",
     "TRANSIENT_REJECTION_KEYWORDS",
+    "WINDOW_CLOSED_KEYWORDS",
+    "WINDOW_NOT_OPEN_KEYWORDS",
+    "parse_batch_datetime",
 ]

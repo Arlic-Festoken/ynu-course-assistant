@@ -749,6 +749,19 @@ class SessionManager:
         self._last_activity_monotonic = self._clock()
         self._last_activity_at = _utc_now_iso()
 
+    async def update_available_batches(
+        self,
+        batches: list[BatchInfo],
+        *,
+        generation: int,
+    ) -> None:
+        """Refresh cached available_batches for the active generation and notify subscribers."""
+        async with self._state_lock:
+            if self._state == SessionState.ACTIVE and self._generation == generation:
+                self._available_batches = list(batches)
+                self.mark_activity()
+                self._emit_session_updated(self.snapshot())
+
     def register_on_expired(self, callback: Callable[[], Awaitable[None]]) -> None:
         """Register an async listener invoked whenever an active session expires."""
         if callback not in self._on_expired_callbacks:
@@ -987,7 +1000,7 @@ class SessionManager:
             await self.handle_possible_expiry(generation)
         except RateLimitSignal as exc:
             if self._rate_limiter is not None:
-                self._rate_limiter.record_rate_limit()
+                self._rate_limiter.record_rate_limit(retry_after_sec=exc.retry_after_sec)
             logger.warning(
                 "Idle heartbeat probe hit transient error (gen=%d): %s",
                 generation,

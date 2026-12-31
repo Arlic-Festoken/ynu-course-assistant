@@ -456,6 +456,10 @@ class YnuApiClient:
     def last_latency_ms(self) -> float | None:
         return self._last_latency_ms
 
+    @property
+    def clock_offset_ms(self) -> int:
+        return self._clock_offset_ms
+
     def register_latency_observer(self, callback: Callable[[float], None]) -> None:
         """Register a synchronous callback invoked with upstream RTT in milliseconds."""
         if callback not in self._latency_observers:

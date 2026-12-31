@@ -125,6 +125,24 @@
           </article>
         </div>
 
+        <!-- Portal-Closed Auto-Watch Bar (shown automatically when portal is not yet open) -->
+        <div id="preflight-autowatch-bar" class="autowatch-bar" role="region" aria-label="未开网自动守候" hidden>
+          <div class="autowatch-info">
+            <p class="autowatch-title">选课系统暂未开放或正在维护？开启自动守候</p>
+            <p class="helper-text">每 30 秒低频检测一次入口（绝不刷爆教务），一旦开放立即响铃并弹窗提醒你去输验证码登录。</p>
+          </div>
+          <div class="autowatch-controls">
+            <span id="pf-autowatch-countdown" class="mono-badge" hidden></span>
+            <label class="filter-toggle" for="pf-autowatch-alert">
+              <input type="checkbox" id="pf-autowatch-alert" checked>
+              <span>开网提醒</span>
+            </label>
+            <button type="button" id="pf-autowatch-btn" class="btn btn-primary btn-sm" aria-pressed="false">
+              开启自动守候开网
+            </button>
+          </div>
+        </div>
+
         <footer class="stage-footer">
           <p id="preflight-gate-hint" class="helper-text"></p>
           <div class="stage-footer-actions">
@@ -149,6 +167,9 @@
           </div>
           <div class="stage-header-actions">
             <span id="login-mode-badge" class="pill pill-slate">真实教务</span>
+            <button type="button" id="login-retry-restore-btn" class="btn btn-secondary btn-sm" hidden>
+              重试恢复会话
+            </button>
             <button type="button" id="login-open-preflight-btn" class="btn btn-ghost btn-sm">设备体检</button>
           </div>
         </header>
@@ -306,6 +327,8 @@
           </div>
           <div class="monitor-cta-group">
             <span id="monitor-pause-reason" class="monitor-reason" hidden></span>
+            <button type="button" id="monitor-skip-wait-btn" class="btn btn-secondary btn-sm" hidden>立即开始</button>
+            <button type="button" id="monitor-schedule-btn" class="btn btn-ghost btn-sm" title="按教务校准时钟定时待机，到点自动开抢">定时预约</button>
             <button type="button" id="monitor-primary-btn" class="btn btn-primary btn-sm">开始监控</button>
           </div>
         </div>
@@ -319,6 +342,8 @@
           <button type="button" id="mock-ghost-btn" class="btn btn-secondary btn-xs">切换幽灵余量</button>
           <button type="button" id="mock-expire-btn" class="btn btn-secondary btn-xs">模拟过期 (401)</button>
           <button type="button" id="mock-ratelimit-btn" class="btn btn-secondary btn-xs">模拟限流 (3×403)</button>
+          <button type="button" id="mock-crash-btn" class="btn btn-secondary btn-xs">模拟崩溃 (3×503)</button>
+          <button type="button" id="mock-window-btn" class="btn btn-secondary btn-xs">模拟未开抢 (+10s)</button>
           <button type="button" id="mock-switch-batch-btn" class="btn btn-secondary btn-xs">模拟切换新轮次</button>
           <button type="button" id="mock-refresh-btn" class="btn btn-ghost btn-xs">刷新模拟状态</button>
         </div>
@@ -836,6 +861,50 @@
       <div class="dialog-actions dialog-actions-split">
         <button type="button" id="settings-cancel-btn" class="btn btn-secondary">关闭</button>
         <button type="submit" id="settings-save-btn" class="btn btn-primary">保存轮询设置</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ==================== MODAL 5: SCHEDULED WINDOW STANDBY ==================== -->
+  <dialog id="schedule-dialog" closedby="any" aria-labelledby="schedule-title" class="app-dialog">
+    <div class="dialog-header">
+      <h1 id="schedule-title" class="dialog-title">定时待机开抢（教务时钟校准）</h1>
+      <button type="button" id="schedule-close-x" class="btn btn-ghost btn-xs" aria-label="关闭弹窗">关闭</button>
+    </div>
+    <p class="dialog-desc">
+      待机期间不刷查课接口，仅通过后台空闲心跳保活登录会话；到达教务校准的开放时间后自动平滑转入礼貌监控。
+    </p>
+    <div id="schedule-error" class="inline-notice notice-danger" role="alert" hidden></div>
+
+    <div class="schedule-meta-box">
+      <div class="kv-row">
+        <span class="muted-text">当前轮次官方开放时间</span>
+        <span id="schedule-batch-begin" class="mono-badge">未提供</span>
+      </div>
+      <div class="kv-row">
+        <span class="muted-text">教务服务器时钟偏差</span>
+        <span id="schedule-clock-offset" class="mono-badge">0 ms</span>
+      </div>
+    </div>
+
+    <form id="schedule-form" class="dialog-form">
+      <div class="preset-section">
+        <span class="preset-label">快速设定</span>
+        <div class="quick-time-row" role="group" aria-label="快速设定预约时间">
+          <button type="button" id="schedule-quick-1m" class="preset-btn">+1 分钟后</button>
+          <button type="button" id="schedule-quick-5m" class="preset-btn">+5 分钟后</button>
+          <button type="button" id="schedule-use-batch-btn" class="preset-btn">使用轮次开放时间</button>
+        </div>
+      </div>
+
+      <div class="form-field">
+        <label for="schedule-datetime">目标自动开抢时间（本地时间）</label>
+        <input id="schedule-datetime" name="scheduled_start_at" type="datetime-local" step="1" required>
+      </div>
+
+      <div class="dialog-actions dialog-actions-split">
+        <button type="button" id="schedule-cancel-btn" class="btn btn-secondary">取消</button>
+        <button type="submit" id="schedule-submit-btn" class="btn btn-primary">启动待机守候</button>
       </div>
     </form>
   </dialog>

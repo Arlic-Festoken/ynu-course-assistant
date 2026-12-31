@@ -10,6 +10,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -206,6 +207,12 @@ class _SseSafeGZipMiddleware:
         await self._gzip_app(scope, receive, send)
 
 
+class StartMonitorRequest(BaseModel):
+    scheduled_start_at: datetime | None = None
+    auto_wait_batch_open: bool = True
+    ignore_window_wait: bool = False
+
+
 class PauseMonitorRequest(BaseModel):
     reason: str = "手动暂停"
 
@@ -392,7 +399,7 @@ def create_app(
     def _should_skip_heartbeat() -> bool:
         mon_snap = monitor.snapshot()
         return (
-            mon_snap.state == MonitorState.PAUSED_RATE_LIMITED
+            mon_snap.state in {MonitorState.PAUSED_RATE_LIMITED, MonitorState.WAITING_UPSTREAM}
             or mon_snap.backoff_until is not None
             or effective_rate_limiter.consecutive_rate_limits > 0
         )
@@ -511,6 +518,7 @@ def create_app(
             max_sse_subscribers=event_bus.max_subscribers,
             safety=effective_rate_limiter.telemetry(
                 paused=mon_snap.state == MonitorState.PAUSED_RATE_LIMITED,
+                recovering=mon_snap.state == MonitorState.WAITING_UPSTREAM,
             ),
         )
 
@@ -630,6 +638,11 @@ def create_app(
     async def api_auth_status() -> SessionSnapshot:
         return session_manager.snapshot()
 
+    @app.post("/api/auth/retry-restore", response_model=SessionSnapshot)
+    async def api_auth_retry_restore() -> SessionSnapshot:
+        await effective_rate_limiter.acquire("interactive")
+        return await session_manager.restore_from_disk()
+
     @app.get("/api/batches", response_model=BatchesResponse)
     async def api_batches(refresh: bool = Query(default=False)) -> BatchesResponse:
         if not refresh:
@@ -661,7 +674,7 @@ def create_app(
         except (UpstreamHttpError, YnuProtocolError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-        session_manager.mark_activity()
+        await session_manager.update_available_batches(batches, generation=creds.generation)
         effective_rate_limiter.record_success()
         snap = session_manager.snapshot()
         return BatchesResponse(
@@ -1020,9 +1033,17 @@ def create_app(
         return monitor.snapshot()
 
     @app.post("/api/monitor/start", response_model=MonitorSnapshot)
-    async def api_monitor_start() -> MonitorSnapshot:
+    async def api_monitor_start(
+        body: Annotated[StartMonitorRequest | None, Body()] = None,
+    ) -> MonitorSnapshot:
         try:
-            return await monitor.start()
+            if body is None:
+                return await monitor.start()
+            return await monitor.start(
+                scheduled_start_at=body.scheduled_start_at,
+                auto_wait_batch_open=body.auto_wait_batch_open,
+                ignore_window_wait=body.ignore_window_wait,
+            )
         except MonitorStartError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 

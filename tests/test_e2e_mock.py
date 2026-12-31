@@ -563,3 +563,120 @@ async def test_e2e_static_ui_csp_hygiene_and_watch_ergonomics(
         assert health["ok"] is True
         assert health["active_watch_count"] == 2
         assert health["safety"]["safety_level"] == "safe"
+
+
+async def test_e2e_portal_closed_maintenance_recovery_crash_self_heal_and_window_countdown(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    async with _running_mock_app(tmp_data_dir) as app, _make_client(app) as client:
+        # 1. Verify new resilience UI controls & strict CSP hygiene
+        html = (await client.get("/")).text
+        for required_id in (
+            'id="preflight-autowatch-bar"',
+            'id="pf-autowatch-btn"',
+            'id="monitor-schedule-btn"',
+            'id="monitor-skip-wait-btn"',
+            'id="schedule-dialog"',
+            'id="mock-crash-btn"',
+            'id="mock-window-btn"',
+            'id="login-retry-restore-btn"',
+        ):
+            assert required_id in html
+        assert "style=" not in html
+        for script_tag in re.findall(r"<script\b[^>]*>", html, flags=re.IGNORECASE):
+            assert "src=" in script_tag.lower()
+
+        # 2. Scenario A: Portal closed / maintenance (503) -> preflight not ready -> reopens -> OK
+        closed = await client.post(
+            "/_mock/portal-status",
+            json={"open": False, "status_code": 503},
+        )
+        assert closed.status_code == 200
+        pf_closed = (await client.get("/api/preflight")).json()
+        assert pf_closed["ready_for_login"] is False
+        assert pf_closed["http_status"] == 503
+
+        reopened = await client.post("/_mock/portal-status", json={"open": True})
+        assert reopened.status_code == 200
+        pf_open = (await client.get("/api/preflight")).json()
+        assert pf_open["ready_for_login"] is True
+        assert pf_open["http_status"] == 200
+
+        # 3. Scenario B: Batch window not yet open -> WAITING_WINDOW -> auto-opens -> grabs!
+        await _login(client)
+        w1 = (
+            await client.post(
+                "/api/watch",
+                json={
+                    "teaching_class_id": "TC_TJKC_001",
+                    "course_number": "CS101",
+                    "course_name": "数据结构与算法",
+                    "teacher_name": "张伟",
+                    "course_type_code": "TJKC",
+                },
+            )
+        ).json()
+        await client.post(
+            "/_mock/release-seat",
+            json={"teaching_class_id": "TC_TJKC_001", "seats": 1},
+        )
+
+        # Open batch 3.0s in the future so WAITING_WINDOW is observed and opens promptly
+        win_resp = await client.post("/_mock/batch-window", json={"opens_in_sec": 3.0})
+        assert win_resp.status_code == 200
+        await client.get("/api/batches", params={"refresh": "true"})
+
+        start_resp = await client.post("/api/monitor/start")
+        assert start_resp.status_code == 200
+        assert start_resp.json()["state"] == "WAITING_WINDOW"
+        assert start_resp.json()["window_opens_at"] is not None
+
+        async def _w1_confirmed() -> bool:
+            items = (await client.get("/api/watch")).json()["items"]
+            target = next((it for it in items if it["id"] == w1["id"]), None)
+            return target is not None and target["status"] == "CONFIRMED"
+
+        await _poll_until(_w1_confirmed, timeout_sec=8.0, interval_sec=0.1)
+
+        # 4. Scenario C: 3x 502 HTML crash burst -> WAITING_UPSTREAM self-heal -> grabs w2!
+        w2 = (
+            await client.post(
+                "/api/watch",
+                json={
+                    "teaching_class_id": "TC_XGXK_001",
+                    "course_number": "GE101",
+                    "course_name": "云南民族文化赏析",
+                    "teacher_name": "周琳",
+                    "course_type_code": "XGXK",
+                },
+            )
+        ).json()
+        await client.post(
+            "/_mock/release-seat",
+            json={"teaching_class_id": "TC_XGXK_001", "seats": 1},
+        )
+        await client.post(
+            "/_mock/server-error",
+            json={"count": 3, "mode": "502_html"},
+        )
+
+        # Use fast sleeper on monitor so 15s+30s crash recovery completes quickly in E2E
+        async def _fast_monitor_sleep(_delay: float) -> None:
+            await asyncio.sleep(0.01)
+
+        app.state.runtime.monitor._sleeper = _fast_monitor_sleep
+        start2 = await client.post("/api/monitor/start", json={"ignore_window_wait": True})
+        assert start2.status_code == 200
+
+        async def _w2_confirmed() -> bool:
+            items = (await client.get("/api/watch")).json()["items"]
+            target = next((it for it in items if it["id"] == w2["id"]), None)
+            return target is not None and target["status"] == "CONFIRMED"
+
+        await _poll_until(_w2_confirmed, timeout_sec=6.0, interval_sec=0.05)
+        assert (await client.get("/api/auth/status")).json()["state"] == "ACTIVE"
+        logs = (await client.get("/api/logs", params={"limit": "50"})).json()["items"]
+        assert any(row["event_type"] == "upstream_outage_recovering" for row in logs)
+        assert any(row["event_type"] == "upstream_recovered" for row in logs)
+        assert any(row["event_type"] == "window_opened" for row in logs)

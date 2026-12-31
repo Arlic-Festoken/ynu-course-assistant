@@ -29,6 +29,8 @@ const WATCH_STATUS_META = {
 const MONITOR_STATE_META = {
   IDLE: { label: "空闲", pillClass: "pill-slate" },
   RUNNING: { label: "监控中", pillClass: "pill-amber" },
+  WAITING_WINDOW: { label: "待机等开抢", pillClass: "pill-indigo" },
+  WAITING_UPSTREAM: { label: "教务波动·自动重连", pillClass: "pill-amber" },
   PAUSED_AUTH_EXPIRED: { label: "会话过期暂停", pillClass: "pill-rose" },
   PAUSED_RATE_LIMITED: { label: "限流保护暂停", pillClass: "pill-rose" },
   PAUSED_MANUAL: { label: "手动暂停", pillClass: "pill-slate" },
@@ -104,6 +106,13 @@ const state = {
   eventSource: null,
   pinCountdownTimer: null,
   countdownTimer: null,
+  preflightAutoWatch: {
+    active: false,
+    intervalSec: 30,
+    nextCheckAtMs: null,
+    timer: null,
+    checking: false,
+  },
   logsRefreshTimer: null,
   selectedRefreshTimer: null,
   mockBatchCounter: 3,
@@ -347,7 +356,29 @@ function sendDesktopNotification(title, body, tag) {
   }
 }
 
+function formatDurationCompact(totalSec) {
+  const sec = Math.max(0, Math.ceil(Number(totalSec) || 0));
+  if (sec < 60) return `${sec}s`;
+  const hours = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const rem = sec % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  if (hours > 0) return `${hours}:${pad(mins)}:${pad(rem)}`;
+  return `${pad(mins)}:${pad(rem)}`;
+}
+
 function updateDocumentTitle() {
+  if (state.stage === "preflight") {
+    if (state.preflightAutoWatch.active) {
+      document.title = `[⏳守候开网] ${BASE_DOCUMENT_TITLE}`;
+    } else if (state.preflight && state.preflight.ready_for_login) {
+      document.title = `[🟢入口就绪] ${BASE_DOCUMENT_TITLE}`;
+    } else {
+      document.title = BASE_DOCUMENT_TITLE;
+    }
+    return;
+  }
+
   if (state.stage !== "workbench") {
     document.title = BASE_DOCUMENT_TITLE;
     return;
@@ -364,6 +395,10 @@ function updateDocumentTitle() {
     document.title = `[⚠️需验证码] ${BASE_DOCUMENT_TITLE}`;
   } else if (monState === "PAUSED_RATE_LIMITED") {
     document.title = `[⏸限流保护] ${BASE_DOCUMENT_TITLE}`;
+  } else if (monState === "WAITING_WINDOW") {
+    document.title = `[⏳待机等开抢] ${BASE_DOCUMENT_TITLE}`;
+  } else if (monState === "WAITING_UPSTREAM") {
+    document.title = `[🔄教务重连中] ${BASE_DOCUMENT_TITLE}`;
   } else if (monState === "RUNNING" && confirmedCount > 0) {
     document.title = `[✅已抢${confirmedCount}门·监控中] ${BASE_DOCUMENT_TITLE}`;
   } else if (monState === "RUNNING") {
@@ -815,6 +850,9 @@ function switchStage(targetStage) {
     $("auth-expired-banner").hidden = true;
     stopCountdownTimer();
   }
+  if (targetStage !== "preflight") {
+    stopPreflightAutoWatch();
+  }
   updateDocumentTitle();
 }
 
@@ -910,15 +948,110 @@ function renderPreflight(report) {
 
   const enterBtn = $("preflight-enter-btn");
   const hint = $("preflight-gate-hint");
+  const autoBar = $("preflight-autowatch-bar");
+  const wasAutoWatching = state.preflightAutoWatch.active;
+
   if (report.ready_for_login) {
     enterBtn.disabled = false;
     hint.textContent = "网络与本机环境已就绪，请确认已阅读防休眠与防互踢提示后进入系统。";
+    if (autoBar) autoBar.hidden = true;
+    if (wasAutoWatching) {
+      stopPreflightAutoWatch();
+      const wantAlert = $("pf-autowatch-alert")?.checked !== false;
+      if (wantAlert) {
+        playBeep("confirmed");
+        sendDesktopNotification(
+          "教务选课入口已开放！",
+          "体检已连通，请立即进入系统输入验证码登录。",
+          "ynu-portal-opened",
+        );
+      }
+      showToast("教务选课入口已恢复开放！请立即点击进入登录。", "success", 9000);
+    }
   } else {
     enterBtn.disabled = true;
-    hint.textContent = "当前教务入口不可达或未就绪，请先检查校园网 / YNU VPN 连接并点击「重新检测」。";
+    hint.textContent = "当前教务入口不可达或未开放，可开启下方「自动守候开网」低频等待，或检查校园网 / YNU VPN 后重试。";
+    if (autoBar) autoBar.hidden = false;
   }
 
+  updatePreflightAutoWatchUi();
   updateMockToolbarVisibility();
+  updateDocumentTitle();
+}
+
+function updatePreflightAutoWatchUi() {
+  const btn = $("pf-autowatch-btn");
+  const badge = $("pf-autowatch-countdown");
+  if (!btn || !badge) return;
+  const aw = state.preflightAutoWatch;
+  btn.setAttribute("aria-pressed", String(aw.active));
+  if (!aw.active) {
+    btn.textContent = "开启自动守候开网";
+    btn.className = "btn btn-primary btn-sm";
+    badge.hidden = true;
+    return;
+  }
+  btn.textContent = "停止自动守候";
+  btn.className = "btn btn-secondary btn-sm";
+  if (aw.checking) {
+    badge.textContent = "检测中…";
+  } else if (aw.nextCheckAtMs) {
+    const remSec = Math.max(1, Math.ceil((aw.nextCheckAtMs - Date.now()) / 1000));
+    badge.textContent = `下次检测 ${remSec}s`;
+  }
+  badge.hidden = false;
+}
+
+function stopPreflightAutoWatch() {
+  const aw = state.preflightAutoWatch;
+  aw.active = false;
+  aw.nextCheckAtMs = null;
+  aw.checking = false;
+  if (aw.timer) {
+    window.clearInterval(aw.timer);
+    aw.timer = null;
+  }
+  updatePreflightAutoWatchUi();
+  updateDocumentTitle();
+}
+
+async function tickPreflightAutoWatch() {
+  const aw = state.preflightAutoWatch;
+  if (!aw.active || aw.checking || state.stage !== "preflight") return;
+  if (aw.nextCheckAtMs && Date.now() < aw.nextCheckAtMs) {
+    updatePreflightAutoWatchUi();
+    return;
+  }
+  aw.checking = true;
+  updatePreflightAutoWatchUi();
+  try {
+    await loadPreflight();
+  } finally {
+    aw.checking = false;
+    if (aw.active) {
+      aw.nextCheckAtMs = Date.now() + aw.intervalSec * 1000;
+    }
+    updatePreflightAutoWatchUi();
+  }
+}
+
+function togglePreflightAutoWatch() {
+  const aw = state.preflightAutoWatch;
+  if (aw.active) {
+    stopPreflightAutoWatch();
+    showToast("已停止自动守候开网。", "info", 2400);
+    return;
+  }
+  aw.active = true;
+  aw.checking = false;
+  aw.nextCheckAtMs = Date.now() + aw.intervalSec * 1000;
+  if (aw.timer) window.clearInterval(aw.timer);
+  aw.timer = window.setInterval(() => {
+    tickPreflightAutoWatch();
+  }, 1000);
+  updatePreflightAutoWatchUi();
+  updateDocumentTitle();
+  showToast(`已开启自动守候：每 ${aw.intervalSec} 秒低频检测教务入口是否开放。`, "info", 3500);
 }
 
 async function copyKeepAwakeCommand() {
@@ -1016,12 +1149,44 @@ async function enterLoginView() {
   if (state.session && state.session.student_code && !$("login-student-code").value) {
     $("login-student-code").value = state.session.student_code;
   }
+  const retryRestoreBtn = $("login-retry-restore-btn");
+  if (retryRestoreBtn) {
+    retryRestoreBtn.hidden = !(
+      state.session &&
+      state.session.state === "EXPIRED" &&
+      !isReadOnlyRemote()
+    );
+  }
   $("login-password").value = "";
   $("login-captcha").value = "";
   resetPasswordToggle("login-password", "login-toggle-password-btn");
   applyReadOnlyUiState();
   if (!isReadOnlyRemote()) {
     await fetchCaptcha("login");
+  }
+}
+
+async function handleRetrySessionRestore() {
+  if (isReadOnlyRemote()) return;
+  const btn = $("login-retry-restore-btn");
+  if (btn) btn.disabled = true;
+  showInlineNotice("login-error", "");
+  try {
+    const snap = await apiFetch("/api/auth/retry-restore", {
+      method: "POST",
+      handle401: false,
+    });
+    state.session = snap;
+    if (snap.state === "ACTIVE") {
+      showToast("教务已恢复，本地保存的会话验证成功！", "success", 3200);
+      await enterWorkbench();
+    } else {
+      showInlineNotice("login-error", "本地会话仍已失效或教务暂不可用，请重新输入验证码登录。");
+    }
+  } catch (err) {
+    showInlineNotice("login-error", err.message || "重试恢复会话失败，请重新输入验证码登录。");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -1383,13 +1548,25 @@ function updateCountdownDisplay() {
   }
 
   const nowMs = Date.now();
+  const clockOffsetMs = Number(state.preflight?.clock_offset_ms || 0);
+  const serverNowMs = nowMs + clockOffsetMs;
   let targetMs = null;
+  let baseNowMs = nowMs;
   let prefix = "";
-  if (mon.backoff_until) {
+
+  if (mon.state === "WAITING_WINDOW" && mon.window_opens_at) {
+    const parsed = Date.parse(mon.window_opens_at);
+    if (!Number.isNaN(parsed) && parsed > serverNowMs) {
+      targetMs = parsed;
+      baseNowMs = serverNowMs;
+      prefix = "距离开抢";
+    }
+  }
+  if (targetMs === null && mon.backoff_until) {
     const parsed = Date.parse(mon.backoff_until);
     if (!Number.isNaN(parsed) && parsed > nowMs) {
       targetMs = parsed;
-      prefix = "限流退避";
+      prefix = mon.state === "WAITING_UPSTREAM" ? "自动重连" : "退避等待";
     }
   }
   if (targetMs === null && mon.state === "RUNNING" && mon.next_poll_at) {
@@ -1406,8 +1583,8 @@ function updateCountdownDisplay() {
     return;
   }
 
-  const remainSec = Math.max(1, Math.ceil((targetMs - nowMs) / 1000));
-  badge.textContent = `${prefix} ${remainSec}s`;
+  const remainSec = Math.max(1, Math.ceil((targetMs - baseNowMs) / 1000));
+  badge.textContent = `${prefix} ${formatDurationCompact(remainSec)}`;
   badge.hidden = false;
 
   if (!state.countdownTimer) {
@@ -1431,12 +1608,16 @@ function renderSafetyTelemetry(mon) {
   const maxRpm = Number(safety.max_requests_per_minute || 20);
   const mult = Number(safety.adaptive_multiplier || 1.0);
   const avgLat = safety.avg_latency_ms;
+  const errStreak = Number(safety.consecutive_server_errors || 0);
   const latSuffix =
     avgLat !== null && avgLat !== undefined ? ` · ${Math.round(Number(avgLat))}ms` : "";
 
   if (safety.safety_level === "paused") {
     safetyPill.className = "pill pill-rose safety-pill";
     safetyPill.textContent = `限流熔断 · ${rpm}/${maxRpm}次/分`;
+  } else if (safety.safety_level === "recovering") {
+    safetyPill.className = "pill pill-amber safety-pill";
+    safetyPill.textContent = `教务波动 · 低频自动重连（连错 ${errStreak} 次）`;
   } else if (safety.safety_level === "throttled") {
     safetyPill.className = "pill pill-amber safety-pill";
     safetyPill.textContent = `自适应降速 ${mult.toFixed(1)}x · ${rpm}/${maxRpm}次/分${latSuffix}`;
@@ -1448,13 +1629,15 @@ function renderSafetyTelemetry(mon) {
   safetyPill.title =
     `近 60 秒请求 ${rpm}/${maxRpm} 次 · 有效最小间隔 ${Number(safety.effective_min_gap_sec || 2).toFixed(1)}s` +
     (avgLat !== null && avgLat !== undefined ? ` · 平均响应 ${Math.round(Number(avgLat))}ms` : "") +
-    ` · 自适应倍率 ${mult.toFixed(1)}x`;
+    ` · 自适应倍率 ${mult.toFixed(1)}x · 连续服务端异常 ${errStreak} 次`;
 }
 
 function renderMonitorBar() {
   const mon = state.monitor;
   const pill = $("monitor-state-pill");
   const primaryBtn = $("monitor-primary-btn");
+  const skipWaitBtn = $("monitor-skip-wait-btn");
+  const scheduleBtn = $("monitor-schedule-btn");
   const reasonEl = $("monitor-pause-reason");
   const backoffEl = $("monitor-backoff-badge");
   const ro = isReadOnlyRemote();
@@ -1470,6 +1653,11 @@ function renderMonitorBar() {
     pill.className = "pill pill-slate";
     primaryBtn.textContent = "开始监控";
     primaryBtn.disabled = ro;
+    if (skipWaitBtn) skipWaitBtn.hidden = true;
+    if (scheduleBtn) {
+      scheduleBtn.hidden = false;
+      scheduleBtn.disabled = ro;
+    }
     updateCountdownDisplay();
     updateDocumentTitle();
     return;
@@ -1483,8 +1671,11 @@ function renderMonitorBar() {
   $("monitor-active-count").textContent = String(mon.active_watch_count ?? 0);
   $("monitor-confirmed-count").textContent = String(mon.confirmed_count ?? 0);
 
-  if (mon.backoff_until) {
-    backoffEl.textContent = `退避至 ${formatClockTime(mon.backoff_until)}`;
+  if (mon.backoff_until && mon.state !== "WAITING_WINDOW") {
+    backoffEl.textContent =
+      mon.state === "WAITING_UPSTREAM"
+        ? `重连于 ${formatClockTime(mon.backoff_until)}`
+        : `退避至 ${formatClockTime(mon.backoff_until)}`;
     backoffEl.hidden = false;
   } else {
     backoffEl.hidden = true;
@@ -1497,7 +1688,21 @@ function renderMonitorBar() {
     reasonEl.hidden = true;
   }
 
-  if (mon.state === "RUNNING") {
+  const isActiveLoop =
+    mon.state === "RUNNING" ||
+    mon.state === "WAITING_WINDOW" ||
+    mon.state === "WAITING_UPSTREAM";
+
+  if (skipWaitBtn) {
+    skipWaitBtn.hidden = mon.state !== "WAITING_WINDOW";
+    skipWaitBtn.disabled = ro;
+  }
+  if (scheduleBtn) {
+    scheduleBtn.hidden = isActiveLoop;
+    scheduleBtn.disabled = ro;
+  }
+
+  if (isActiveLoop) {
     primaryBtn.textContent = "暂停监控";
     primaryBtn.className = "btn btn-secondary btn-sm";
   } else if (
@@ -1535,10 +1740,17 @@ async function handleMonitorPrimaryAction() {
     return;
   }
 
+  const isActiveLoop = Boolean(
+    mon &&
+      (mon.state === "RUNNING" ||
+        mon.state === "WAITING_WINDOW" ||
+        mon.state === "WAITING_UPSTREAM"),
+  );
+
   btn.disabled = true;
   try {
     let nextMon;
-    if (mon && mon.state === "RUNNING") {
+    if (isActiveLoop) {
       nextMon = await apiFetch("/api/monitor/pause", {
         method: "POST",
         body: { reason: "手动暂停" },
@@ -1551,10 +1763,22 @@ async function handleMonitorPrimaryAction() {
         mon.state === "PAUSED_AUTH_EXPIRED")
     ) {
       nextMon = await apiFetch("/api/monitor/resume", { method: "POST" });
-      showToast("监控已恢复运行。", "success", 2800);
+      showToast(
+        nextMon.state === "WAITING_WINDOW"
+          ? "已进入窗口待机守候，到达开放时间将自动开抢。"
+          : "监控已恢复运行。",
+        "success",
+        3000,
+      );
     } else {
       nextMon = await apiFetch("/api/monitor/start", { method: "POST" });
-      showToast("监控已启动，正在按礼貌节奏轮询余量。", "success", 2800);
+      showToast(
+        nextMon.state === "WAITING_WINDOW"
+          ? "检测到选课尚未到开放时间，已进入低频保活待机，到点自动开抢。"
+          : "监控已启动，正在按礼貌节奏轮询余量。",
+        "success",
+        3200,
+      );
     }
     state.monitor = nextMon;
     renderMonitorBar();
@@ -1563,6 +1787,101 @@ async function handleMonitorPrimaryAction() {
     showToast(err.message || "监控操作失败", "error");
   } finally {
     btn.disabled = isReadOnlyRemote();
+  }
+}
+
+async function handleMonitorSkipWindowWait() {
+  if (isReadOnlyRemote()) return;
+  const btn = $("monitor-skip-wait-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const nextMon = await apiFetch("/api/monitor/start", {
+      method: "POST",
+      body: { ignore_window_wait: true },
+    });
+    state.monitor = nextMon;
+    renderMonitorBar();
+    showToast("已跳过窗口等待，立即开始礼貌监控。", "info", 2600);
+    scheduleLogsRefresh();
+  } catch (err) {
+    showToast(err.message || "跳过等待失败", "error");
+  } finally {
+    if (btn) btn.disabled = isReadOnlyRemote();
+  }
+}
+
+function formatDateTimeLocalInput(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  );
+}
+
+function getActiveBatchInfo() {
+  if (!state.session || !Array.isArray(state.session.available_batches)) return null;
+  return (
+    state.session.available_batches.find((b) => b.code === state.session.batch_code) || null
+  );
+}
+
+function openScheduleDialog() {
+  if (isReadOnlyRemote()) return;
+  showInlineNotice("schedule-error", "");
+  const batch = getActiveBatchInfo();
+  const beginRaw = batch && batch.begin_time ? String(batch.begin_time).trim() : "";
+  $("schedule-batch-begin").textContent = beginRaw || "未提供";
+  const offset = Number(state.preflight?.clock_offset_ms || 0);
+  $("schedule-clock-offset").textContent = `${offset >= 0 ? "+" : ""}${offset} ms`;
+
+  const useBatchBtn = $("schedule-use-batch-btn");
+  if (useBatchBtn) {
+    useBatchBtn.disabled = !beginRaw;
+  }
+
+  const defaultTarget = new Date(Date.now() + 60_000);
+  $("schedule-datetime").value = formatDateTimeLocalInput(defaultTarget);
+  $("schedule-dialog").showModal();
+}
+
+async function handleScheduleSubmit(event) {
+  event.preventDefault();
+  if (isReadOnlyRemote()) return;
+  const rawValue = $("schedule-datetime").value;
+  if (!rawValue) {
+    showInlineNotice("schedule-error", "请选择目标自动开抢时间。");
+    return;
+  }
+  const parsed = new Date(rawValue);
+  if (Number.isNaN(parsed.getTime())) {
+    showInlineNotice("schedule-error", "时间格式无效，请重新选择。");
+    return;
+  }
+  if (parsed.getTime() <= Date.now() + 1000) {
+    showInlineNotice("schedule-error", "预约时间必须晚于当前时间。");
+    return;
+  }
+
+  const submitBtn = $("schedule-submit-btn");
+  submitBtn.disabled = true;
+  showInlineNotice("schedule-error", "");
+  try {
+    const nextMon = await apiFetch("/api/monitor/start", {
+      method: "POST",
+      body: {
+        scheduled_start_at: parsed.toISOString(),
+        auto_wait_batch_open: false,
+      },
+    });
+    state.monitor = nextMon;
+    renderMonitorBar();
+    $("schedule-dialog").close();
+    showToast("已启动定时待机守候，到达教务校准时间将自动开抢。", "success", 3600);
+    scheduleLogsRefresh();
+  } catch (err) {
+    showInlineNotice("schedule-error", err.message || "启动定时待机失败");
+  } finally {
+    submitBtn.disabled = false;
   }
 }
 
@@ -1743,6 +2062,19 @@ async function runMockAction(action) {
         body: { count: 3 },
       });
       showToast("已注入连续 3 次 WAF HTTP 403，监控连续命中将触发限流熔断。", "warn");
+    } else if (action === "crash") {
+      await apiFetch("/_mock/server-error", {
+        method: "POST",
+        body: { count: 3, mode: "503" },
+      });
+      showToast("已注入连续 3 次 HTTP 503 网站崩溃，监控将自动低频重连并在恢复后续抢。", "warn");
+    } else if (action === "window") {
+      await apiFetch("/_mock/batch-window", {
+        method: "POST",
+        body: { opens_in_sec: 10 },
+      });
+      await handleRefreshBatches();
+      showToast("已将当前模拟轮次设为 10 秒后开放，点击「开始监控」即可体验倒计时待机自动开抢。", "info", 4500);
     } else if (action === "switch-batch") {
       const num = state.mockBatchCounter;
       state.mockBatchCounter += 1;
@@ -3158,12 +3490,34 @@ function connectSse() {
   });
 
   source.addEventListener("watch_reordered", (event) => {
-    const items = parseSsePayload(event);
+    const payload = parseSsePayload(event);
+    const items = Array.isArray(payload) ? payload : payload && payload.items;
     if (!Array.isArray(items)) return;
     state.watchItems = items;
     renderWatchTable();
     renderSearchTable();
     renderStaleBatchBanner();
+  });
+
+  source.addEventListener("window_opened", () => {
+    playBeep("confirmed");
+    showToast("已到达选课开放时间，监控已自动切换为运行中！", "success", 5000);
+    sendDesktopNotification(
+      "选课窗口已开放！",
+      "监控已自动切换为运行状态，正在礼貌巡检目标课程余量。",
+      "ynu-window-opened",
+    );
+    scheduleLogsRefresh();
+  });
+
+  source.addEventListener("upstream_recovered", () => {
+    showToast("教务系统已恢复正常响应，监控已自动切回正常节奏。", "success", 4500);
+    sendDesktopNotification(
+      "教务系统已恢复！",
+      "助手已自动结束低频重连并恢复正常余量监控。",
+      "ynu-upstream-recovered",
+    );
+    scheduleLogsRefresh();
   });
 
   source.addEventListener("course_confirmed", (event) => {
@@ -3247,9 +3601,11 @@ function bindEvents() {
   // Stage 1: Preflight
   $("preflight-recheck-btn").addEventListener("click", () => loadPreflight());
   $("pf-copy-cmd-btn").addEventListener("click", copyKeepAwakeCommand);
+  $("pf-autowatch-btn").addEventListener("click", togglePreflightAutoWatch);
   $("preflight-enter-btn").addEventListener("click", handleEnterFromPreflight);
 
   // Stage 2: Login
+  $("login-retry-restore-btn").addEventListener("click", handleRetrySessionRestore);
   $("login-open-preflight-btn").addEventListener("click", async () => {
     switchStage("preflight");
     await loadPreflight();
@@ -3269,6 +3625,26 @@ function bindEvents() {
   $("batch-select").addEventListener("change", handleBatchSelectChange);
   $("refresh-batches-btn").addEventListener("click", handleRefreshBatches);
   $("monitor-primary-btn").addEventListener("click", handleMonitorPrimaryAction);
+  $("monitor-skip-wait-btn").addEventListener("click", handleMonitorSkipWindowWait);
+  $("monitor-schedule-btn").addEventListener("click", openScheduleDialog);
+  $("schedule-form").addEventListener("submit", handleScheduleSubmit);
+  $("schedule-cancel-btn").addEventListener("click", () => $("schedule-dialog").close());
+  $("schedule-close-x").addEventListener("click", () => $("schedule-dialog").close());
+  $("schedule-quick-1m").addEventListener("click", () => {
+    $("schedule-datetime").value = formatDateTimeLocalInput(new Date(Date.now() + 60_000));
+  });
+  $("schedule-quick-5m").addEventListener("click", () => {
+    $("schedule-datetime").value = formatDateTimeLocalInput(new Date(Date.now() + 300_000));
+  });
+  $("schedule-use-batch-btn").addEventListener("click", () => {
+    const batch = getActiveBatchInfo();
+    if (!batch || !batch.begin_time) return;
+    const normalized = String(batch.begin_time).trim().replace(" ", "T");
+    const parsed = new Date(normalized);
+    if (!Number.isNaN(parsed.getTime())) {
+      $("schedule-datetime").value = formatDateTimeLocalInput(parsed);
+    }
+  });
   $("open-settings-btn").addEventListener("click", openSettingsDialog);
   $("wb-open-preflight-btn").addEventListener("click", async () => {
     switchStage("preflight");
@@ -3316,6 +3692,8 @@ function bindEvents() {
   $("mock-ghost-btn").addEventListener("click", () => runMockAction("ghost"));
   $("mock-expire-btn").addEventListener("click", () => runMockAction("expire"));
   $("mock-ratelimit-btn").addEventListener("click", () => runMockAction("ratelimit"));
+  $("mock-crash-btn").addEventListener("click", () => runMockAction("crash"));
+  $("mock-window-btn").addEventListener("click", () => runMockAction("window"));
   $("mock-switch-batch-btn").addEventListener("click", () => runMockAction("switch-batch"));
   $("mock-refresh-btn").addEventListener("click", () => loadMockState());
 

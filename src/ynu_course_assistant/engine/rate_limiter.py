@@ -14,7 +14,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 Priority = Literal["interactive", "monitor"]
-SafetyLevel = Literal["safe", "throttled", "paused"]
+SafetyLevel = Literal["safe", "throttled", "recovering", "paused"]
 
 MIN_POLL_INTERVAL_SEC: float = 5.0
 MAX_POLL_INTERVAL_MIN_SEC: float = 120.0
@@ -22,8 +22,10 @@ MAX_POLL_INTERVAL_MAX_SEC: float = 300.0
 MIN_REQUEST_GAP_FLOOR_SEC: float = 2.0
 MAX_EFFECTIVE_GAP_SEC: float = 15.0
 BACKOFF_STEPS_SEC: tuple[float, float, float] = (30.0, 60.0, 120.0)
+SERVER_ERROR_RECOVERY_STEPS_SEC: tuple[float, ...] = (15.0, 30.0, 60.0, 90.0, 120.0)
+SERVER_ERROR_MAX_OUTAGE_FAILURES: int = 30
 MAX_RETRY_AFTER_CLAMP_SEC: float = 600.0
-SERVER_ERROR_BACKOFF_THRESHOLD: int = 3
+SERVER_ERROR_BACKOFF_THRESHOLD: int = 2
 DEFAULT_MAX_REQUESTS_PER_MINUTE: int = 20
 MIN_MAX_REQUESTS_PER_MINUTE: int = 6
 MAX_MAX_REQUESTS_PER_MINUTE: int = 25
@@ -183,7 +185,7 @@ class RateLimiter:
         """Automatic slowdown factor when upstream is slow or returning repeated errors."""
         if self._consecutive_rate_limits >= 1:
             return 2.5
-        if self._consecutive_server_errors >= SERVER_ERROR_BACKOFF_THRESHOLD or (
+        if self._consecutive_server_errors >= 3 or (
             self._latency_ewma_ms is not None and self._latency_ewma_ms > _LATENCY_VERY_SLOW_MS
         ):
             return 2.0
@@ -226,13 +228,20 @@ class RateLimiter:
                 + (1.0 - _LATENCY_EWMA_ALPHA) * self._latency_ewma_ms
             )
 
-    def telemetry(self, *, paused: bool = False) -> SafetyTelemetry:
+    def telemetry(
+        self,
+        *,
+        paused: bool = False,
+        recovering: bool = False,
+    ) -> SafetyTelemetry:
         """Return a live secret-free snapshot of rate-limit & server-protection health."""
         mult = self.adaptive_multiplier
         req_count = self.requests_last_minute
         level: SafetyLevel
         if paused:
             level = "paused"
+        elif recovering:
+            level = "recovering"
         elif mult > 1.0 or req_count >= int(self._max_requests_per_minute * 0.8):
             level = "throttled"
         else:
@@ -286,14 +295,25 @@ class RateLimiter:
         return (should_pause, backoff)
 
     def record_server_error(self) -> tuple[bool, float]:
-        """Record a 5xx/timeout error and return (should_pause_circuit, backoff_sec)."""
+        """Record a 5xx/timeout/HTML-outage error with jittered half-open recovery backoff.
+
+        Unlike WAF 403/429 (which hard-pauses on the 3rd hit to protect the account),
+        server crashes enter low-frequency jittered auto-recovery (15 -> 30 -> 60 -> 90 -> 120s)
+        so brief 3-15 minute campus outages recover automatically without stranding monitoring.
+        """
         self._consecutive_server_errors += 1
         if self._consecutive_server_errors < SERVER_ERROR_BACKOFF_THRESHOLD:
             return (False, 0.0)
         offset = self._consecutive_server_errors - SERVER_ERROR_BACKOFF_THRESHOLD
-        step_idx = min(offset, len(BACKOFF_STEPS_SEC) - 1)
-        should_pause = offset >= len(BACKOFF_STEPS_SEC) - 1
-        return (should_pause, BACKOFF_STEPS_SEC[step_idx])
+        step_idx = min(offset, len(SERVER_ERROR_RECOVERY_STEPS_SEC) - 1)
+        base = SERVER_ERROR_RECOVERY_STEPS_SEC[step_idx]
+        raw_jittered = float(self._rng(base * 0.85, base * 1.15))
+        if not math.isfinite(raw_jittered):
+            backoff = base
+        else:
+            backoff = round(min(max(raw_jittered, base * 0.85), base * 1.15), 2)
+        should_pause = self._consecutive_server_errors >= SERVER_ERROR_MAX_OUTAGE_FAILURES
+        return (should_pause, backoff)
 
     def reset_breaker(self) -> None:
         """Manually clear both rate-limit and server-error circuit-breaker counters."""

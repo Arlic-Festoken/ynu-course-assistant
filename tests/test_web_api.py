@@ -1506,3 +1506,63 @@ async def test_health_search_cache_watch_cap_ergonomics_gzip_and_sse_limit(
             finally:
                 for sub in held_subs:
                     await sub.aclose()
+
+
+async def test_scheduled_start_ignore_wait_retry_restore_and_heartbeat_window_policy(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    cfg = AppConfig(data_dir=tmp_data_dir, mock=True, lan=False)
+    limiter = _RecordingRateLimiter()
+    async with _running_app(cfg, rate_limiter=limiter) as app:
+        runtime = app.state.runtime
+        async with _make_client(app) as client:
+            await _login_via_api(client)
+            w_resp = await client.post(
+                "/api/watch",
+                json={
+                    "teaching_class_id": "TC_TJKC_001",
+                    "course_name": "数据结构与算法",
+                    "course_type_code": "TJKC",
+                },
+            )
+            assert w_resp.status_code == 201
+
+            # 1. Scheduled start enters WAITING_WINDOW; heartbeat stays enabled during window wait
+            future_iso = (datetime.now(UTC) + timedelta(minutes=20)).isoformat()
+            start_resp = await client.post(
+                "/api/monitor/start",
+                json={"scheduled_start_at": future_iso, "auto_wait_batch_open": False},
+            )
+            assert start_resp.status_code == 200
+            start_data = start_resp.json()
+            assert start_data["state"] == "WAITING_WINDOW"
+            assert start_data["window_opens_at"] is not None
+            assert runtime.session_manager._should_skip_heartbeat() is False
+
+            # 2. Heartbeat skips during WAITING_UPSTREAM (outage) to avoid piling onto crashes
+            runtime.monitor._state = MonitorState.WAITING_UPSTREAM
+            assert runtime.session_manager._should_skip_heartbeat() is True
+            runtime.monitor._state = MonitorState.WAITING_WINDOW
+
+            # 3. ignore_window_wait=True switches immediately to RUNNING
+            skip_resp = await client.post(
+                "/api/monitor/start",
+                json={"ignore_window_wait": True},
+            )
+            assert skip_resp.status_code == 200
+            assert skip_resp.json()["state"] == "RUNNING"
+            assert skip_resp.json()["window_opens_at"] is None
+            await client.post("/api/monitor/pause", json={"reason": "test stop"})
+
+            # 4. POST /api/auth/retry-restore recovers persisted session after transient outage
+            assert runtime.mock_state is not None
+            runtime.mock_state.set_server_error_responses(1, mode="503")
+            failed_restore = await runtime.session_manager.restore_from_disk()
+            assert failed_restore.state.value == "EXPIRED"
+            # session.json was preserved on disk because the failure was transient 503
+            assert runtime.session_store.load() is not None
+
+            retry_resp = await client.post("/api/auth/retry-restore")
+            assert retry_resp.status_code == 200
+            assert retry_resp.json()["state"] == "ACTIVE"
