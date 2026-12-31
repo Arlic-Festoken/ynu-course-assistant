@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from ynu_course_assistant.protocol.client import (
     AUTH_EXPIRED_KEYWORDS,
+    MAX_CAPTCHA_BYTES,
+    MAX_RESPONSE_BYTES,
+    MAX_RETRY_AFTER_SEC,
     AuthExpiredSignal,
     RateLimitSignal,
     UpstreamHttpError,
     YnuApiClient,
     YnuProtocolError,
+    parse_retry_after,
 )
 from ynu_course_assistant.protocol.endpoints import (
     DEFAULT_BASE_URL,
@@ -44,6 +48,9 @@ __all__ = [
     "CourseType",
     "DEFAULT_BASE_URL",
     "LoginSuccess",
+    "MAX_CAPTCHA_BYTES",
+    "MAX_RESPONSE_BYTES",
+    "MAX_RETRY_AFTER_SEC",
     "RateLimitSignal",
     "RawApiOutcome",
     "SelectedCourse",
@@ -56,6 +63,7 @@ __all__ = [
     "YnuProtocolError",
     "extract_origin",
     "normalize_base_url",
+    "parse_retry_after",
     "parse_bool_field",
     "parse_int_field",
 ]

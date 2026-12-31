@@ -5,6 +5,9 @@
 
 const STORAGE_PREFLIGHT_ACK = "ynu_preflight_ack";
 const STORAGE_SOUND_ENABLED = "ynu_sound_enabled";
+const STORAGE_COLOR_SCHEME = "color-scheme";
+const STORAGE_NOTIFY_ENABLED = "ynu_desktop_notify";
+const BASE_DOCUMENT_TITLE = "云南大学本科生选课助手";
 
 const COURSE_TYPE_LABELS = {
   TJKC: "推荐课程",
@@ -59,6 +62,8 @@ const state = {
     poll_interval_max_sec: 18,
     min_request_gap_sec: 2,
     heartbeat_interval_sec: 60,
+    max_requests_per_minute: 20,
+    max_active_watch_items: 12,
   },
   watchItems: [],
   logs: [],
@@ -72,6 +77,10 @@ const state = {
     rawRowCount: 0,
     items: [],
     hasSearched: false,
+    onlyAvailable: false,
+    hideConflict: false,
+    hideWatched: false,
+    sortBy: "default",
   },
   selectedCourses: [],
   totalCredits: 0,
@@ -87,10 +96,14 @@ const state = {
   reloginChallengeId: "",
   captchaLoading: { login: false, relogin: false },
   pendingWatchCourse: null,
+  editingWatchItem: null,
   activeTab: "search",
+  activateTabFn: null,
   soundEnabled: loadSoundPreference(),
+  notifyEnabled: loadNotifyPreference(),
   eventSource: null,
   pinCountdownTimer: null,
+  countdownTimer: null,
   logsRefreshTimer: null,
   selectedRefreshTimer: null,
   mockBatchCounter: 3,
@@ -156,6 +169,232 @@ function saveSoundPreference(enabled) {
   } catch {
     // Ignore storage errors.
   }
+}
+
+function loadNotifyPreference() {
+  try {
+    return localStorage.getItem(STORAGE_NOTIFY_ENABLED) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function saveNotifyPreference(enabled) {
+  try {
+    localStorage.setItem(STORAGE_NOTIFY_ENABLED, enabled ? "1" : "0");
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function getStoredTheme() {
+  try {
+    const saved = localStorage.getItem(STORAGE_COLOR_SCHEME);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // Ignore storage errors.
+  }
+  return "system";
+}
+
+function updateSystemThemeLabel() {
+  const label = $("theme-system-label");
+  if (!label) return;
+  const isSystemDark =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches;
+  label.textContent = isSystemDark ? "跟随系统（深色）" : "跟随系统（浅色）";
+}
+
+function applyTheme(mode, { persist = true } = {}) {
+  const normalized = mode === "light" || mode === "dark" ? mode : "system";
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) {
+    meta.content = normalized === "system" ? "light dark" : normalized;
+  }
+  if (normalized === "system") {
+    delete document.documentElement.dataset.theme;
+  } else {
+    document.documentElement.dataset.theme = normalized;
+  }
+
+  if (persist) {
+    try {
+      if (normalized === "system") {
+        localStorage.removeItem(STORAGE_COLOR_SCHEME);
+      } else {
+        localStorage.setItem(STORAGE_COLOR_SCHEME, normalized);
+      }
+    } catch {
+      // Theme still applies to current view even if storage is unavailable.
+    }
+  }
+
+  const radioId =
+    normalized === "light"
+      ? "theme-radio-light"
+      : normalized === "dark"
+        ? "theme-radio-dark"
+        : "theme-radio-system";
+  const radio = $(radioId);
+  if (radio) radio.checked = true;
+  updateSystemThemeLabel();
+}
+
+function setupThemeControls() {
+  applyTheme(getStoredTheme(), { persist: false });
+
+  for (const radio of document.querySelectorAll('input[name="theme_mode"]')) {
+    radio.addEventListener("change", () => {
+      if (radio.checked) {
+        applyTheme(radio.value, { persist: true });
+      }
+    });
+  }
+
+  if (typeof window.matchMedia === "function") {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    // Update the system option label only; never delete a pinned user preference.
+    mq.addEventListener("change", () => updateSystemThemeLabel());
+  }
+
+  window.addEventListener("storage", (event) => {
+    if (event.key === STORAGE_COLOR_SCHEME) {
+      applyTheme(getStoredTheme(), { persist: false });
+    }
+  });
+}
+
+function updateNotifyButton() {
+  const btn = $("settings-notify-btn");
+  const hint = $("settings-notify-hint");
+  if (!btn || !hint) return;
+
+  if (!("Notification" in window)) {
+    btn.textContent = "浏览器不支持";
+    btn.disabled = true;
+    btn.setAttribute("aria-pressed", "false");
+    hint.textContent = "当前浏览器环境不支持桌面通知 API。";
+    return;
+  }
+
+  if (Notification.permission === "denied") {
+    btn.textContent = "已被浏览器拦截";
+    btn.disabled = false;
+    btn.setAttribute("aria-pressed", "false");
+    hint.textContent = "请在浏览器地址栏站点权限中允许通知后再开启。";
+    return;
+  }
+
+  const active = Boolean(state.notifyEnabled && Notification.permission === "granted");
+  btn.disabled = false;
+  btn.setAttribute("aria-pressed", String(active));
+  btn.textContent = active ? "已开启" : "已关闭";
+  hint.textContent = active
+    ? "抢到课程、会话过期或限流暂停时将弹出系统桌面通知。"
+    : "开启后，在后台运行抢课时可收到系统桌面弹窗提醒。";
+}
+
+async function toggleDesktopNotifications() {
+  if (!("Notification" in window)) {
+    showToast("当前浏览器不支持桌面通知。", "warn");
+    return;
+  }
+
+  if (state.notifyEnabled && Notification.permission === "granted") {
+    state.notifyEnabled = false;
+    saveNotifyPreference(false);
+    updateNotifyButton();
+    showToast("已关闭桌面弹窗通知。", "info", 2400);
+    return;
+  }
+
+  if (Notification.permission === "denied") {
+    showToast("浏览器已拒绝通知权限，请在站点设置中手动允许。", "warn", 4500);
+    updateNotifyButton();
+    return;
+  }
+
+  let permission = Notification.permission;
+  if (permission === "default") {
+    try {
+      permission = await Notification.requestPermission();
+    } catch {
+      permission = "denied";
+    }
+  }
+
+  if (permission === "granted") {
+    state.notifyEnabled = true;
+    saveNotifyPreference(true);
+    updateNotifyButton();
+    showToast("桌面弹窗通知已开启。", "success", 2800);
+  } else {
+    state.notifyEnabled = false;
+    saveNotifyPreference(false);
+    updateNotifyButton();
+    showToast("未获得通知权限，已保持关闭。", "warn", 3200);
+  }
+}
+
+function sendDesktopNotification(title, body, tag) {
+  if (!state.notifyEnabled || !("Notification" in window)) return;
+  if (Notification.permission !== "granted") return;
+  try {
+    new Notification(title, { body, tag });
+  } catch {
+    // Ignore notification errors on restricted environments.
+  }
+}
+
+function updateDocumentTitle() {
+  if (state.stage !== "workbench") {
+    document.title = BASE_DOCUMENT_TITLE;
+    return;
+  }
+
+  const sessionState = state.session ? state.session.state : "LOGGED_OUT";
+  const monState = state.monitor ? state.monitor.state : "IDLE";
+  const activeCount = state.monitor ? Number(state.monitor.active_watch_count || 0) : 0;
+  const confirmedCount = state.monitor
+    ? Number(state.monitor.confirmed_count || 0)
+    : state.watchItems.filter((item) => item.status === "CONFIRMED").length;
+
+  if (sessionState === "EXPIRED" || monState === "PAUSED_AUTH_EXPIRED") {
+    document.title = `[⚠️需验证码] ${BASE_DOCUMENT_TITLE}`;
+  } else if (monState === "PAUSED_RATE_LIMITED") {
+    document.title = `[⏸限流保护] ${BASE_DOCUMENT_TITLE}`;
+  } else if (monState === "RUNNING" && confirmedCount > 0) {
+    document.title = `[✅已抢${confirmedCount}门·监控中] ${BASE_DOCUMENT_TITLE}`;
+  } else if (monState === "RUNNING") {
+    document.title = `[监控中 ${activeCount}门] ${BASE_DOCUMENT_TITLE}`;
+  } else if (confirmedCount > 0) {
+    document.title = `[✅已抢${confirmedCount}门] ${BASE_DOCUMENT_TITLE}`;
+  } else {
+    document.title = BASE_DOCUMENT_TITLE;
+  }
+}
+
+function createSeatMeter(remain, capacity) {
+  const cap = Number(capacity);
+  const rem = Number(remain);
+  if (!Number.isFinite(cap) || cap <= 0) return null;
+  const clampedRemain = Math.max(0, Math.min(cap, Number.isFinite(rem) ? rem : 0));
+  const ratio = clampedRemain / cap;
+  let cls = "seat-meter seat-meter-open";
+  if (clampedRemain <= 0) {
+    cls = "seat-meter seat-meter-full";
+  } else if (ratio <= 0.15) {
+    cls = "seat-meter seat-meter-low";
+  }
+  return createEl("progress", {
+    className: cls,
+    attrs: {
+      value: String(clampedRemain),
+      max: String(cap),
+      "aria-label": `当前余量 ${clampedRemain} / 容量 ${cap}`,
+    },
+  });
 }
 
 function isPreflightAcknowledged() {
@@ -372,6 +611,13 @@ function setupDialogEnhancements() {
     }
   });
 
+  // Clear pending/editing watch item when watch dialog closes.
+  const watchAddDialog = $("watch-add-dialog");
+  watchAddDialog.addEventListener("close", () => {
+    state.pendingWatchCourse = null;
+    state.editingWatchItem = null;
+  });
+
   // Clear password input whenever re-login dialog closes.
   const reloginDialog = $("relogin-dialog");
   reloginDialog.addEventListener("close", () => {
@@ -446,10 +692,9 @@ function applyReadOnlyUiState() {
     if (el) el.disabled = ro;
   }
 
-  // Workbench write controls
+  // Workbench write controls (Settings remains openable for local theme/notification prefs)
   for (const id of [
     "batch-select",
-    "open-settings-btn",
     "logout-btn",
     "banner-relogin-btn",
   ]) {
@@ -568,7 +813,9 @@ function switchStage(targetStage) {
 
   if (targetStage !== "workbench") {
     $("auth-expired-banner").hidden = true;
+    stopCountdownTimer();
   }
+  updateDocumentTitle();
 }
 
 /* ==================== STAGE 1: PREFLIGHT ==================== */
@@ -685,8 +932,7 @@ async function copyKeepAwakeCommand() {
       const area = document.createElement("textarea");
       area.value = cmd;
       area.setAttribute("readonly", "");
-      area.style.position = "fixed";
-      area.style.opacity = "0";
+      area.className = "sr-only";
       document.body.appendChild(area);
       area.select();
       document.execCommand("copy");
@@ -941,6 +1187,8 @@ function clearWorkbenchSessionData() {
   state.selectedReloadPending = false;
   state.searchSeq += 1;
   $("search-submit-btn").disabled = false;
+  const forceBtn = $("search-force-refresh-btn");
+  if (forceBtn) forceBtn.disabled = false;
   state.selectedCourses = [];
   state.totalCredits = 0;
   state.timetable = { arranged: [], unarranged: [] };
@@ -1015,6 +1263,7 @@ function renderSessionBar() {
 
   renderBatchSelect(snap);
   renderStaleBatchBanner();
+  updateDocumentTitle();
 }
 
 function renderBatchSelect(snap) {
@@ -1116,6 +1365,92 @@ async function loadMonitorStatus() {
   renderMonitorBar();
 }
 
+function stopCountdownTimer() {
+  if (state.countdownTimer) {
+    window.clearInterval(state.countdownTimer);
+    state.countdownTimer = null;
+  }
+}
+
+function updateCountdownDisplay() {
+  const badge = $("monitor-countdown-badge");
+  if (!badge) return;
+  const mon = state.monitor;
+  if (!mon || state.stage !== "workbench") {
+    badge.hidden = true;
+    stopCountdownTimer();
+    return;
+  }
+
+  const nowMs = Date.now();
+  let targetMs = null;
+  let prefix = "";
+  if (mon.backoff_until) {
+    const parsed = Date.parse(mon.backoff_until);
+    if (!Number.isNaN(parsed) && parsed > nowMs) {
+      targetMs = parsed;
+      prefix = "限流退避";
+    }
+  }
+  if (targetMs === null && mon.state === "RUNNING" && mon.next_poll_at) {
+    const parsed = Date.parse(mon.next_poll_at);
+    if (!Number.isNaN(parsed) && parsed > nowMs) {
+      targetMs = parsed;
+      prefix = "下次巡检";
+    }
+  }
+
+  if (targetMs === null) {
+    badge.hidden = true;
+    stopCountdownTimer();
+    return;
+  }
+
+  const remainSec = Math.max(1, Math.ceil((targetMs - nowMs) / 1000));
+  badge.textContent = `${prefix} ${remainSec}s`;
+  badge.hidden = false;
+
+  if (!state.countdownTimer) {
+    state.countdownTimer = window.setInterval(updateCountdownDisplay, 1000);
+  }
+}
+
+function renderSafetyTelemetry(mon) {
+  const safetyPill = $("monitor-safety-pill");
+  if (!safetyPill) return;
+  const safety = mon && mon.safety ? mon.safety : null;
+  if (!safety) {
+    const maxRpm = state.settings.max_requests_per_minute || 20;
+    safetyPill.className = "pill pill-emerald safety-pill";
+    safetyPill.textContent = `安全护盾 · 0/${maxRpm}次/分`;
+    safetyPill.title = "礼貌串行限速保护已启用";
+    return;
+  }
+
+  const rpm = Number(safety.requests_last_minute || 0);
+  const maxRpm = Number(safety.max_requests_per_minute || 20);
+  const mult = Number(safety.adaptive_multiplier || 1.0);
+  const avgLat = safety.avg_latency_ms;
+  const latSuffix =
+    avgLat !== null && avgLat !== undefined ? ` · ${Math.round(Number(avgLat))}ms` : "";
+
+  if (safety.safety_level === "paused") {
+    safetyPill.className = "pill pill-rose safety-pill";
+    safetyPill.textContent = `限流熔断 · ${rpm}/${maxRpm}次/分`;
+  } else if (safety.safety_level === "throttled") {
+    safetyPill.className = "pill pill-amber safety-pill";
+    safetyPill.textContent = `自适应降速 ${mult.toFixed(1)}x · ${rpm}/${maxRpm}次/分${latSuffix}`;
+  } else {
+    safetyPill.className = "pill pill-emerald safety-pill";
+    safetyPill.textContent = `安全护盾 · ${rpm}/${maxRpm}次/分${latSuffix}`;
+  }
+
+  safetyPill.title =
+    `近 60 秒请求 ${rpm}/${maxRpm} 次 · 有效最小间隔 ${Number(safety.effective_min_gap_sec || 2).toFixed(1)}s` +
+    (avgLat !== null && avgLat !== undefined ? ` · 平均响应 ${Math.round(Number(avgLat))}ms` : "") +
+    ` · 自适应倍率 ${mult.toFixed(1)}x`;
+}
+
 function renderMonitorBar() {
   const mon = state.monitor;
   const pill = $("monitor-state-pill");
@@ -1128,11 +1463,15 @@ function renderMonitorBar() {
   const maxS = state.settings.poll_interval_max_sec;
   $("monitor-interval-display").textContent = `间隔 ${minS}–${maxS}s`;
 
+  renderSafetyTelemetry(mon);
+
   if (!mon) {
     pill.textContent = "空闲";
     pill.className = "pill pill-slate";
     primaryBtn.textContent = "开始监控";
     primaryBtn.disabled = ro;
+    updateCountdownDisplay();
+    updateDocumentTitle();
     return;
   }
 
@@ -1177,6 +1516,8 @@ function renderMonitorBar() {
   }
 
   primaryBtn.disabled = ro;
+  updateCountdownDisplay();
+  updateDocumentTitle();
 }
 
 async function handleMonitorPrimaryAction() {
@@ -1231,18 +1572,40 @@ async function loadSettings() {
   renderMonitorBar();
 }
 
+function syncSettingsPresetHighlight() {
+  const minVal = Number($("settings-min-sec").value);
+  const maxVal = Number($("settings-max-sec").value);
+  for (const btn of document.querySelectorAll(".preset-btn")) {
+    const pMin = Number(btn.dataset.min);
+    const pMax = Number(btn.dataset.max);
+    btn.classList.toggle("is-active", minVal === pMin && maxVal === pMax);
+  }
+}
+
 async function openSettingsDialog() {
-  if (isReadOnlyRemote()) return;
   showInlineNotice("settings-error", "");
   try {
     await loadSettings();
   } catch {
     // Keep last known settings if fetch fails.
   }
+  const ro = isReadOnlyRemote();
   $("settings-min-sec").value = String(state.settings.poll_interval_min_sec);
   $("settings-max-sec").value = String(state.settings.poll_interval_max_sec);
+  $("settings-min-sec").disabled = ro;
+  $("settings-max-sec").disabled = ro;
+  $("settings-save-btn").disabled = ro;
+  for (const btn of document.querySelectorAll(".preset-btn")) {
+    btn.disabled = ro;
+  }
+  syncSettingsPresetHighlight();
+
   $("settings-min-gap").textContent = `${state.settings.min_request_gap_sec}s`;
+  $("settings-max-rpm").textContent = `${state.settings.max_requests_per_minute || 20} 次/分`;
+  $("settings-max-watch").textContent = `${state.settings.max_active_watch_items || 12} 门`;
   $("settings-heartbeat").textContent = `${state.settings.heartbeat_interval_sec}s`;
+  applyTheme(getStoredTheme(), { persist: false });
+  updateNotifyButton();
   $("settings-dialog").showModal();
 }
 
@@ -1426,6 +1789,7 @@ function setupTabs() {
       loadSelectedAndTimetable();
     }
   }
+  state.activateTabFn = activateTab;
 
   for (let i = 0; i < tabs.length; i += 1) {
     const { key, tab } = tabs[i];
@@ -1468,6 +1832,31 @@ function setupSearchControls() {
     runCourseSearch(0);
   });
 
+  $("search-force-refresh-btn").addEventListener("click", () => {
+    state.search.keyword = $("search-keyword").value.trim();
+    runCourseSearch(state.search.page, { forceRefresh: true });
+  });
+
+  $("filter-only-available").addEventListener("change", (event) => {
+    state.search.onlyAvailable = Boolean(event.target.checked);
+    renderSearchTable();
+  });
+
+  $("filter-hide-conflict").addEventListener("change", (event) => {
+    state.search.hideConflict = Boolean(event.target.checked);
+    renderSearchTable();
+  });
+
+  $("filter-hide-watched").addEventListener("change", (event) => {
+    state.search.hideWatched = Boolean(event.target.checked);
+    renderSearchTable();
+  });
+
+  $("search-sort-select").addEventListener("change", (event) => {
+    state.search.sortBy = event.target.value || "default";
+    renderSearchTable();
+  });
+
   $("search-prev-btn").addEventListener("click", () => {
     if (state.search.page > 0) {
       runCourseSearch(state.search.page - 1);
@@ -1479,13 +1868,15 @@ function setupSearchControls() {
   });
 }
 
-async function runCourseSearch(pageNumber) {
+async function runCourseSearch(pageNumber, { forceRefresh = false } = {}) {
   const submitBtn = $("search-submit-btn");
+  const refreshBtn = $("search-force-refresh-btn");
   const prevBtn = $("search-prev-btn");
   const nextBtn = $("search-next-btn");
   const seq = ++state.searchSeq;
 
   submitBtn.disabled = true;
+  if (refreshBtn) refreshBtn.disabled = true;
   prevBtn.disabled = true;
   nextBtn.disabled = true;
   showInlineNotice("search-error", "");
@@ -1496,6 +1887,9 @@ async function runCourseSearch(pageNumber) {
     page: String(pageNumber),
     page_size: String(state.search.pageSize),
   });
+  if (forceRefresh) {
+    params.set("force_refresh", "true");
+  }
 
   try {
     const data = await apiFetch(`/api/courses/search?${params.toString()}`);
@@ -1510,6 +1904,9 @@ async function runCourseSearch(pageNumber) {
     state.search.items = data.items || [];
     state.search.hasSearched = true;
     renderSearchTable();
+    if (forceRefresh) {
+      showToast("已绕过本地缓存，拉取最新教务余量。", "info", 2200);
+    }
   } catch (err) {
     if (seq !== state.searchSeq) return;
     showInlineNotice("search-error", err.message || "查询课程失败");
@@ -1517,11 +1914,52 @@ async function runCourseSearch(pageNumber) {
   } finally {
     if (seq === state.searchSeq) {
       submitBtn.disabled = false;
+      if (refreshBtn) refreshBtn.disabled = false;
     }
   }
 }
 
-function updateSearchPagination() {
+function getFilteredSearchItems() {
+  const { items, onlyAvailable, hideConflict, hideWatched, sortBy } = state.search;
+  let result = items.filter((course) => {
+    if (onlyAvailable && (course.is_full || Number(course.remain) <= 0)) {
+      return false;
+    }
+    if (hideConflict && course.is_conflict) {
+      return false;
+    }
+    if (hideWatched) {
+      const existing = findActiveWatchByTcId(course.teaching_class_id);
+      if (existing && (existing.status === "WATCHING" || existing.status === "CONFIRMED")) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  if (sortBy === "remain_desc") {
+    result = [...result].sort((a, b) => Number(b.remain || 0) - Number(a.remain || 0));
+  } else if (sortBy === "name_asc") {
+    result = [...result].sort((a, b) =>
+      String(a.course_name || "").localeCompare(String(b.course_name || ""), "zh-CN"),
+    );
+  }
+  return result;
+}
+
+function resetLocalSearchFilters() {
+  state.search.onlyAvailable = false;
+  state.search.hideConflict = false;
+  state.search.hideWatched = false;
+  state.search.sortBy = "default";
+  $("filter-only-available").checked = false;
+  $("filter-hide-conflict").checked = false;
+  $("filter-hide-watched").checked = false;
+  $("search-sort-select").value = "default";
+  renderSearchTable();
+}
+
+function updateSearchPagination(filteredCount = null) {
   const { page, pageSize, totalCount, rawRowCount, hasSearched, courseType, items } =
     state.search;
   const prevBtn = $("search-prev-btn");
@@ -1540,7 +1978,9 @@ function updateSearchPagination() {
   const label = COURSE_TYPE_LABELS[courseType] || courseType;
   const totalPages = Math.max(1, Math.ceil(totalCount / Math.max(1, pageSize)));
   indicator.textContent = `第 ${page + 1} / ${totalPages} 页`;
-  summary.textContent = `${label} · 当前页 ${items.length} 个教学班（教务分页总数 ${totalCount}）`;
+  const shown = filteredCount !== null ? filteredCount : items.length;
+  const filterNote = shown !== items.length ? `（本地筛选显示 ${shown} / ${items.length}）` : "";
+  summary.textContent = `${label} · 当前页 ${items.length} 个教学班${filterNote} · 教务分页总数 ${totalCount}`;
   prevBtn.disabled = page <= 0;
   const fetchedSoFar = page * pageSize + rawRowCount;
   nextBtn.disabled = rawRowCount <= 0 || fetchedSoFar >= totalCount;
@@ -1557,7 +1997,8 @@ function findActiveWatchByTcId(tcId) {
 }
 
 function renderSearchTable() {
-  updateSearchPagination();
+  const filteredItems = state.search.hasSearched ? getFilteredSearchItems() : [];
+  updateSearchPagination(filteredItems.length);
   const tbody = $("search-tbody");
   clearNode(tbody);
 
@@ -1587,8 +2028,30 @@ function renderSearchTable() {
     return;
   }
 
+  if (filteredItems.length === 0) {
+    const row = createEl(
+      "tr",
+      { className: "empty-row" },
+      createEl(
+        "td",
+        { attrs: { colspan: "6" } },
+        "本地筛选条件隐藏了本页全部课程。",
+        " ",
+        createEl("button", {
+          type: "button",
+          className: "btn btn-secondary btn-xs",
+          text: "重置本地筛选",
+          onClick: resetLocalSearchFilters,
+        }),
+      ),
+    );
+    tbody.appendChild(row);
+    return;
+  }
+
   const ro = isReadOnlyRemote();
-  for (const course of state.search.items) {
+  const frag = document.createDocumentFragment();
+  for (const course of filteredItems) {
     const existingWatch = findActiveWatchByTcId(course.teaching_class_id);
     const full = Boolean(course.is_full || course.remain <= 0);
 
@@ -1619,14 +2082,22 @@ function renderSearchTable() {
     const seatCell = createEl(
       "td",
       { attrs: { "data-label": "余量 / 容量" } },
-      createEl("span", {
-        className: "mono-badge",
-        text: `${course.remain} / ${course.capacity}`,
-      }),
-      " ",
-      full
-        ? createEl("span", { className: "pill pill-rose", text: "已满" })
-        : createEl("span", { className: "pill pill-emerald", text: "有余量" }),
+      createEl(
+        "div",
+        { className: "seat-cell-stack" },
+        createEl(
+          "div",
+          { className: "seat-cell-top" },
+          createEl("span", {
+            className: "mono-badge",
+            text: `${course.remain} / ${course.capacity}`,
+          }),
+          full
+            ? createEl("span", { className: "pill pill-rose", text: "已满" })
+            : createEl("span", { className: "pill pill-emerald", text: "有余量" }),
+        ),
+        createSeatMeter(course.remain, course.capacity),
+      ),
     );
 
     const conflictCell = createEl("td", { attrs: { "data-label": "时间冲突" } });
@@ -1690,7 +2161,7 @@ function renderSearchTable() {
     }
     actionCell.appendChild(actionsWrap);
 
-    tbody.appendChild(
+    frag.appendChild(
       createEl(
         "tr",
         {},
@@ -1703,12 +2174,28 @@ function renderSearchTable() {
       ),
     );
   }
+  tbody.appendChild(frag);
+}
+
+function populateConflictGroupDatalist() {
+  const datalist = $("existing-conflict-groups");
+  clearNode(datalist);
+  const groups = new Set();
+  for (const item of state.watchItems) {
+    if (item.conflict_group_id) groups.add(item.conflict_group_id);
+  }
+  for (const grp of groups) {
+    datalist.appendChild(createEl("option", { attrs: { value: grp } }));
+  }
 }
 
 function openWatchAddDialog(course) {
   if (isReadOnlyRemote()) return;
   state.pendingWatchCourse = course;
+  state.editingWatchItem = null;
 
+  $("watch-add-title").textContent = "加入待抢清单";
+  $("watch-add-confirm-btn").textContent = "确认加入待抢";
   $("watch-add-course-name").textContent = course.course_name;
   const typeLabel = COURSE_TYPE_LABELS[course.course_type_code] || course.course_type_code;
   $("watch-add-course-meta").textContent =
@@ -1723,28 +2210,68 @@ function openWatchAddDialog(course) {
     conflictWarn.textContent = "";
   }
 
-  // Populate existing conflict groups into <datalist> for quick selection.
-  const datalist = $("existing-conflict-groups");
-  clearNode(datalist);
-  const groups = new Set();
-  for (const item of state.watchItems) {
-    if (item.conflict_group_id) groups.add(item.conflict_group_id);
-  }
-  for (const grp of groups) {
-    datalist.appendChild(createEl("option", { attrs: { value: grp } }));
-  }
-
+  populateConflictGroupDatalist();
   $("watch-conflict-group").value = "";
+  $("watch-add-dialog").showModal();
+}
+
+function openWatchEditGroupDialog(item) {
+  if (isReadOnlyRemote()) return;
+  state.pendingWatchCourse = null;
+  state.editingWatchItem = item;
+
+  $("watch-add-title").textContent = "修改互斥备选组";
+  $("watch-add-confirm-btn").textContent = "保存分组修改";
+  $("watch-add-course-name").textContent = item.course_name;
+  const typeLabel = COURSE_TYPE_LABELS[item.course_type_code] || item.course_type_code;
+  $("watch-add-course-meta").textContent =
+    `${typeLabel} · ${item.teacher_name || "未知教师"} · ${item.teaching_class_id}`;
+
+  const conflictWarn = $("watch-add-conflict-warn");
+  conflictWarn.hidden = true;
+  conflictWarn.textContent = "";
+
+  populateConflictGroupDatalist();
+  $("watch-conflict-group").value = item.conflict_group_id || "";
   $("watch-add-dialog").showModal();
 }
 
 async function handleWatchAddSubmit(event) {
   event.preventDefault();
-  if (isReadOnlyRemote() || !state.pendingWatchCourse) return;
+  if (isReadOnlyRemote()) return;
 
-  const course = state.pendingWatchCourse;
   const groupId = $("watch-conflict-group").value.trim() || null;
   const confirmBtn = $("watch-add-confirm-btn");
+
+  if (state.editingWatchItem) {
+    const editing = state.editingWatchItem;
+    confirmBtn.disabled = true;
+    try {
+      const updated = await apiFetch(`/api/watch/${editing.id}`, {
+        method: "PATCH",
+        body: { conflict_group_id: groupId },
+      });
+      upsertWatchItemLocal(updated);
+      $("watch-add-dialog").close();
+      state.editingWatchItem = null;
+      showToast(
+        groupId
+          ? `已更新《${updated.course_name}》互斥组为「${groupId}」`
+          : `已清除《${updated.course_name}》互斥组设置`,
+        "success",
+        2800,
+      );
+      scheduleLogsRefresh();
+    } catch (err) {
+      showToast(err.message || "更新互斥组失败", "error");
+    } finally {
+      confirmBtn.disabled = false;
+    }
+    return;
+  }
+
+  if (!state.pendingWatchCourse) return;
+  const course = state.pendingWatchCourse;
   confirmBtn.disabled = true;
 
   try {
@@ -1836,12 +2363,36 @@ function renderWatchTable() {
     }
   }
 
+  const maxWatch = Number(state.settings.max_active_watch_items || 12);
+  const quotaPill = $("watch-quota-pill");
+  const quotaStat = $("watch-stat-quota");
+  if (quotaStat) {
+    quotaStat.textContent = `${counts.WATCHING} / ${maxWatch}`;
+  }
+  if (quotaPill) {
+    quotaPill.className =
+      counts.WATCHING >= maxWatch
+        ? "pill pill-rose"
+        : counts.WATCHING >= maxWatch - 2
+          ? "pill pill-amber"
+          : "pill pill-indigo";
+  }
+
   $("watch-stat-watching").textContent = String(counts.WATCHING);
   $("watch-stat-confirmed").textContent = String(counts.CONFIRMED);
   $("watch-stat-retired").textContent = String(counts.RETIRED_BY_CONFLICT);
   $("watch-stat-blocked").textContent = String(counts.BLOCKED);
   $("watch-stat-stale").textContent = String(counts.STALE_BATCH);
   $("tab-watch-count").textContent = String(state.watchItems.length);
+
+  const ro = isReadOnlyRemote();
+  const cleanableCount = counts.RETIRED_BY_CONFLICT + counts.BLOCKED + counts.STALE_BATCH;
+  const cleanupBtn = $("watch-cleanup-btn");
+  if (cleanupBtn) {
+    cleanupBtn.disabled = ro || cleanableCount <= 0;
+    cleanupBtn.textContent =
+      cleanableCount > 0 ? `清理非监控项 (${cleanableCount})` : "清理非监控项";
+  }
 
   const tbody = $("watch-tbody");
   clearNode(tbody);
@@ -1851,19 +2402,31 @@ function renderWatchTable() {
       createEl(
         "tr",
         { className: "empty-row" },
-        createEl("td", {
-          text: "暂无待抢课程，请前往「查课添加」选择目标教学班。",
-          attrs: { colspan: "7" },
-        }),
+        createEl(
+          "td",
+          { attrs: { colspan: "7" } },
+          "暂无待抢课程。",
+          " ",
+          createEl("button", {
+            type: "button",
+            className: "btn btn-primary btn-xs",
+            text: "前往查课添加",
+            onClick: () => {
+              if (state.activateTabFn) state.activateTabFn("search");
+            },
+          }),
+        ),
       ),
     );
+    updateDocumentTitle();
     return;
   }
 
-  const ro = isReadOnlyRemote();
   const activeBatch = state.session ? state.session.batch_code : "";
+  const frag = document.createDocumentFragment();
 
-  for (const item of state.watchItems) {
+  for (let idx = 0; idx < state.watchItems.length; idx += 1) {
+    const item = state.watchItems[idx];
     const statusMeta = WATCH_STATUS_META[item.status] || {
       label: item.status,
       pillClass: "pill-slate",
@@ -1873,11 +2436,24 @@ function renderWatchTable() {
     const titleHeader = createEl(
       "th",
       { attrs: { scope: "row" } },
-      createEl("span", { className: "cell-title", text: item.course_name }),
-      createEl("span", {
-        className: "cell-sub mono-text",
-        text: `${typeLabel} · ${item.teaching_class_id}`,
-      }),
+      createEl(
+        "div",
+        { className: "priority-title-row" },
+        createEl("span", {
+          className: "priority-rank",
+          text: `#${idx + 1}`,
+          attrs: { title: `抢课优先级第 ${idx + 1} 位` },
+        }),
+        createEl(
+          "div",
+          {},
+          createEl("span", { className: "cell-title", text: item.course_name }),
+          createEl("span", {
+            className: "cell-sub mono-text",
+            text: `${typeLabel} · ${item.teaching_class_id}`,
+          }),
+        ),
+      ),
     );
 
     const teacherCell = createEl(
@@ -1897,24 +2473,28 @@ function renderWatchTable() {
         : createEl("span", { className: "muted-text", text: "—" }),
     );
 
-    const seatText =
+    const hasSeatInfo =
       item.last_remain !== null &&
       item.last_remain !== undefined &&
       item.last_capacity !== null &&
-      item.last_capacity !== undefined
-        ? `${item.last_remain} / ${item.last_capacity}`
-        : "待检查";
+      item.last_capacity !== undefined;
+    const seatText = hasSeatInfo ? `${item.last_remain} / ${item.last_capacity}` : "待检查";
 
     const seatCell = createEl(
       "td",
       { attrs: { "data-label": "最新余量" } },
-      createEl("span", { className: "mono-badge", text: seatText }),
-      item.last_checked_at
-        ? createEl("span", {
-            className: "cell-sub mono-text",
-            text: `更新 ${formatClockTime(item.last_checked_at)}`,
-          })
-        : null,
+      createEl(
+        "div",
+        { className: "seat-cell-stack" },
+        createEl("span", { className: "mono-badge", text: seatText }),
+        hasSeatInfo ? createSeatMeter(item.last_remain, item.last_capacity) : null,
+        item.last_checked_at
+          ? createEl("span", {
+              className: "cell-sub mono-text",
+              text: `更新 ${formatClockTime(item.last_checked_at)}`,
+            })
+          : null,
+      ),
     );
 
     const statusCell = createEl(
@@ -1939,6 +2519,43 @@ function renderWatchTable() {
 
     const actionCell = createEl("td", { attrs: { "data-label": "操作" } });
     const actionsWrap = createEl("div", { className: "cell-actions" });
+
+    if (state.watchItems.length > 1) {
+      actionsWrap.appendChild(
+        createEl(
+          "span",
+          { className: "priority-btn-group" },
+          createEl("button", {
+            type: "button",
+            className: "btn btn-ghost btn-xs",
+            text: "↑",
+            disabled: ro || idx === 0,
+            attrs: { title: "提高优先级", "aria-label": `提高《${item.course_name}》优先级` },
+            onClick: () => handleWatchMove(idx, -1),
+          }),
+          createEl("button", {
+            type: "button",
+            className: "btn btn-ghost btn-xs",
+            text: "↓",
+            disabled: ro || idx === state.watchItems.length - 1,
+            attrs: { title: "降低优先级", "aria-label": `降低《${item.course_name}》优先级` },
+            onClick: () => handleWatchMove(idx, 1),
+          }),
+        ),
+      );
+    }
+
+    if (item.status !== "CONFIRMED") {
+      actionsWrap.appendChild(
+        createEl("button", {
+          type: "button",
+          className: "btn btn-ghost btn-xs",
+          text: "改组",
+          disabled: ro,
+          onClick: () => openWatchEditGroupDialog(item),
+        }),
+      );
+    }
 
     const canRetry =
       (item.status === "BLOCKED" || item.status === "RETIRED_BY_CONFLICT") &&
@@ -1979,7 +2596,44 @@ function renderWatchTable() {
       messageCell,
       actionCell,
     );
-    tbody.appendChild(row);
+    frag.appendChild(row);
+  }
+  tbody.appendChild(frag);
+  updateDocumentTitle();
+}
+
+async function handleWatchMove(index, delta) {
+  if (isReadOnlyRemote()) return;
+  const targetIndex = index + delta;
+  if (targetIndex < 0 || targetIndex >= state.watchItems.length) return;
+  const reordered = [...state.watchItems];
+  const [moved] = reordered.splice(index, 1);
+  reordered.splice(targetIndex, 0, moved);
+  const itemIds = reordered.map((it) => it.id);
+  try {
+    const data = await apiFetch("/api/watch/reorder", {
+      method: "POST",
+      body: { item_ids: itemIds },
+    });
+    state.watchItems = data.items || reordered;
+    renderWatchTable();
+  } catch (err) {
+    showToast(err.message || "调整优先级失败", "error");
+  }
+}
+
+async function handleWatchCleanup() {
+  if (isReadOnlyRemote()) return;
+  const btn = $("watch-cleanup-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch("/api/watch/cleanup", { method: "POST" });
+    await loadWatchList();
+    showToast(`已清理 ${res.removed_count} 条非监控条目。`, "info", 2600);
+    scheduleLogsRefresh();
+  } catch (err) {
+    showToast(err.message || "清理失败", "error");
+    renderWatchTable();
   }
 }
 
@@ -2087,6 +2741,7 @@ function renderSelectedTable() {
     return;
   }
 
+  const frag = document.createDocumentFragment();
   for (const course of state.selectedCourses) {
     const nameHeader = createEl(
       "th",
@@ -2134,7 +2789,7 @@ function renderSelectedTable() {
       );
     }
 
-    tbody.appendChild(
+    frag.appendChild(
       createEl(
         "tr",
         {},
@@ -2147,6 +2802,7 @@ function renderSelectedTable() {
       ),
     );
   }
+  tbody.appendChild(frag);
 }
 
 function renderTimetable() {
@@ -2305,6 +2961,7 @@ function renderLogs() {
     return;
   }
 
+  const frag = document.createDocumentFragment();
   for (const entry of state.logs) {
     const level = (entry.level || "INFO").toUpperCase();
     let entryClass = "log-entry";
@@ -2342,8 +2999,9 @@ function renderLogs() {
         })
       : null;
 
-    list.appendChild(createEl("li", { className: entryClass }, metaRow, msgRow, tcRow));
+    frag.appendChild(createEl("li", { className: entryClass }, metaRow, msgRow, tcRow));
   }
+  list.appendChild(frag);
 }
 
 function setSseIndicator(mode, text) {
@@ -2468,6 +3126,7 @@ function connectSse() {
       (payload && payload.reason) ||
       "教务系统返回登录失效信号，后台监控已自动暂停。";
     showToast("会话已过期，请立即重新输入验证码登录以恢复监控。", "error", 7000);
+    sendDesktopNotification("教务会话已过期", reason, "ynu-auth-expired");
     if (state.stage === "workbench") {
       triggerAuthExpiredUi(reason);
     }
@@ -2483,7 +3142,9 @@ function connectSse() {
     if (prevState !== mon.state) {
       if (mon.state === "PAUSED_RATE_LIMITED") {
         playBeep("expired");
-        showToast(mon.pause_reason || "触发限流保护，监控已自动暂停。", "error", 7000);
+        const msg = mon.pause_reason || "触发限流保护，监控已自动暂停。";
+        showToast(msg, "error", 7000);
+        sendDesktopNotification("选课助手已触发限流保护", msg, "ynu-rate-limited");
       }
       scheduleLogsRefresh();
     }
@@ -2496,15 +3157,26 @@ function connectSse() {
     scheduleLogsRefresh();
   });
 
+  source.addEventListener("watch_reordered", (event) => {
+    const items = parseSsePayload(event);
+    if (!Array.isArray(items)) return;
+    state.watchItems = items;
+    renderWatchTable();
+    renderSearchTable();
+    renderStaleBatchBanner();
+  });
+
   source.addEventListener("course_confirmed", (event) => {
     const record = parseSsePayload(event);
     if (!record) return;
     upsertWatchItemLocal(record);
     playBeep("confirmed");
-    showToast(
-      `已抢到并核实保留：《${record.course_name || record.teaching_class_id}》！`,
-      "success",
-      9000,
+    const courseLabel = record.course_name || record.teaching_class_id;
+    showToast(`已抢到并核实保留：《${courseLabel}》！`, "success", 9000);
+    sendDesktopNotification(
+      "抢课成功并已核实保留！",
+      `《${courseLabel}》已确认出现在教务权威已选课表中。`,
+      `ynu-confirmed-${record.teaching_class_id}`,
     );
     scheduleLogsRefresh();
     scheduleSelectedRefresh();
@@ -2523,11 +3195,48 @@ function connectSse() {
 
 /* ==================== BOOT & EVENT WIRING ==================== */
 
+function setupKeyboardShortcuts() {
+  document.addEventListener("keydown", (event) => {
+    if (state.stage !== "workbench") return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (document.querySelector("dialog[open]")) return;
+
+    const target = event.target;
+    if (
+      target instanceof HTMLElement &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+
+    if (event.key === "/") {
+      event.preventDefault();
+      if (state.activateTabFn) state.activateTabFn("search");
+      const input = $("search-keyword");
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    } else if (event.key === "1") {
+      if (state.activateTabFn) state.activateTabFn("search");
+    } else if (event.key === "2") {
+      if (state.activateTabFn) state.activateTabFn("watch");
+    } else if (event.key === "3") {
+      if (state.activateTabFn) state.activateTabFn("selected");
+    }
+  });
+}
+
 function bindEvents() {
   setupDialogEnhancements();
+  setupThemeControls();
   setupTabs();
   setupSearchControls();
   setupLogFilters();
+  setupKeyboardShortcuts();
 
   bindPasswordToggle("login-password", "login-toggle-password-btn");
   bindPasswordToggle("relogin-password", "relogin-toggle-password-btn");
@@ -2583,8 +3292,21 @@ function bindEvents() {
   $("settings-form").addEventListener("submit", handleSettingsSubmit);
   $("settings-cancel-btn").addEventListener("click", () => $("settings-dialog").close());
   $("settings-close-x").addEventListener("click", () => $("settings-dialog").close());
+  $("settings-notify-btn").addEventListener("click", toggleDesktopNotifications);
+  $("settings-min-sec").addEventListener("input", syncSettingsPresetHighlight);
+  $("settings-max-sec").addEventListener("input", syncSettingsPresetHighlight);
+  for (const presetBtn of document.querySelectorAll(".preset-btn")) {
+    presetBtn.addEventListener("click", () => {
+      if (isReadOnlyRemote()) return;
+      $("settings-min-sec").value = presetBtn.dataset.min || "10";
+      $("settings-max-sec").value = presetBtn.dataset.max || "18";
+      syncSettingsPresetHighlight();
+    });
+  }
+  updateNotifyButton();
 
-  // Tab refresh buttons
+  // Tab refresh & watch-list ergonomics
+  $("watch-cleanup-btn").addEventListener("click", handleWatchCleanup);
   $("watch-refresh-btn").addEventListener("click", () => loadWatchList());
   $("selected-refresh-btn").addEventListener("click", () => loadSelectedAndTimetable());
   $("logs-refresh-btn").addEventListener("click", () => loadLogs());

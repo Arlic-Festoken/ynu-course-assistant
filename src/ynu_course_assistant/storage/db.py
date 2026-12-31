@@ -60,6 +60,7 @@ class WatchItemRecord(BaseModel):
     teaching_place: str
     credit: str
     conflict_group_id: str | None = None
+    priority_order: int = 0
     status: WatchStatus
     last_remain: int | None = None
     last_capacity: int | None = None
@@ -84,10 +85,13 @@ class AuditLogRecord(BaseModel):
 class StateDB:
     """Thread-safe SQLite WAL persistence layer for watch items, logs, and preferences."""
 
+    _AUTO_PRUNE_EVERY: int = 100
+
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._log_write_count: int = 0
 
     def __enter__(self) -> StateDB:
         self.init_schema()
@@ -128,6 +132,9 @@ class StateDB:
         conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-8000")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=5000")
         self._conn = conn
@@ -150,6 +157,7 @@ class StateDB:
                     teaching_place TEXT NOT NULL DEFAULT '',
                     credit TEXT NOT NULL DEFAULT '',
                     conflict_group_id TEXT,
+                    priority_order INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'WATCHING',
                     last_remain INTEGER,
                     last_capacity INTEGER,
@@ -190,6 +198,23 @@ class StateDB:
                 """
             )
             conn.commit()
+            # Idempotent migration for pre-existing DBs created before priority_order
+            cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(watch_items)").fetchall()
+            }
+            if "priority_order" not in cols:
+                with conn:
+                    conn.execute(
+                        "ALTER TABLE watch_items "
+                        "ADD COLUMN priority_order INTEGER NOT NULL DEFAULT 0"
+                    )
+                    conn.execute("UPDATE watch_items SET priority_order = id")
+            with conn:
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_watch_items_priority "
+                    "ON watch_items(priority_order, id)"
+                )
             self._secure_db_files()
 
     @staticmethod
@@ -207,6 +232,7 @@ class StateDB:
             conflict_group_id=(
                 str(row["conflict_group_id"]) if row["conflict_group_id"] is not None else None
             ),
+            priority_order=int(row["priority_order"]),
             status=WatchStatus(str(row["status"])),
             last_remain=int(row["last_remain"]) if row["last_remain"] is not None else None,
             last_capacity=int(row["last_capacity"]) if row["last_capacity"] is not None else None,
@@ -265,6 +291,7 @@ class StateDB:
                         teaching_place,
                         credit,
                         conflict_group_id,
+                        priority_order,
                         status,
                         last_remain,
                         last_capacity,
@@ -272,7 +299,11 @@ class StateDB:
                         last_message,
                         created_at,
                         confirmed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        COALESCE((SELECT MAX(priority_order) + 1 FROM watch_items), 0),
+                        ?, ?, ?, NULL, ?, ?, ?
+                    )
                     ON CONFLICT(batch_code, teaching_class_id) DO UPDATE SET
                         course_number = excluded.course_number,
                         course_name = excluded.course_name,
@@ -329,13 +360,98 @@ class StateDB:
         with self._lock:
             conn = self._connect()
             if include_removed:
-                rows = conn.execute("SELECT * FROM watch_items ORDER BY id ASC").fetchall()
+                rows = conn.execute(
+                    "SELECT * FROM watch_items ORDER BY priority_order ASC, id ASC"
+                ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM watch_items WHERE status != ? ORDER BY id ASC",
+                    "SELECT * FROM watch_items WHERE status != ? "
+                    "ORDER BY priority_order ASC, id ASC",
                     (WatchStatus.REMOVED.value,),
                 ).fetchall()
             return [self._row_to_watch_item(row) for row in rows]
+
+    def count_active_watching(self, batch_code: str | None = None) -> int:
+        with self._lock:
+            conn = self._connect()
+            if batch_code:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM watch_items WHERE status = ? AND batch_code = ?",
+                    (WatchStatus.WATCHING.value, batch_code),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM watch_items WHERE status = ?",
+                    (WatchStatus.WATCHING.value,),
+                ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+    def reorder_watch_items(self, ordered_ids: list[int]) -> list[WatchItemRecord]:
+        """Update watch_items priority_order according to the provided ID ordering."""
+        with self._lock:
+            conn = self._connect()
+            seen: set[int] = set()
+            unique_ids: list[int] = []
+            for item_id in ordered_ids:
+                if item_id not in seen:
+                    seen.add(item_id)
+                    unique_ids.append(item_id)
+
+            existing_rows = conn.execute(
+                "SELECT id FROM watch_items ORDER BY priority_order ASC, id ASC"
+            ).fetchall()
+            existing_ids = [int(r["id"]) for r in existing_rows]
+            existing_set = set(existing_ids)
+
+            final_order = [i for i in unique_ids if i in existing_set]
+            final_order.extend(i for i in existing_ids if i not in seen)
+
+            with conn:
+                for pos, item_id in enumerate(final_order):
+                    conn.execute(
+                        "UPDATE watch_items SET priority_order = ? WHERE id = ?",
+                        (pos, item_id),
+                    )
+            return self.list_watch_items(include_removed=False)
+
+    def update_watch_conflict_group(
+        self,
+        item_id: int,
+        conflict_group_id: str | None,
+    ) -> WatchItemRecord | None:
+        """Update conflict_group_id for an existing watch item."""
+        cleaned = conflict_group_id.strip() if conflict_group_id else None
+        cleaned = cleaned or None
+        with self._lock:
+            conn = self._connect()
+            with conn:
+                cur = conn.execute(
+                    "UPDATE watch_items SET conflict_group_id = ? WHERE id = ?",
+                    (cleaned, item_id),
+                )
+            if cur.rowcount == 0:
+                return None
+            return self.get_watch_item(item_id)
+
+    def clear_inactive_watch_items(self) -> int:
+        """Mark BLOCKED, RETIRED_BY_CONFLICT, and STALE_BATCH items as REMOVED."""
+        inactive_statuses = (
+            WatchStatus.BLOCKED.value,
+            WatchStatus.RETIRED_BY_CONFLICT.value,
+            WatchStatus.STALE_BATCH.value,
+        )
+        with self._lock:
+            conn = self._connect()
+            with conn:
+                cur = conn.execute(
+                    """
+                    UPDATE watch_items
+                    SET status = ?
+                    WHERE status IN (?, ?, ?)
+                    """,
+                    (WatchStatus.REMOVED.value, *inactive_statuses),
+                )
+            return int(cur.rowcount)
 
     def get_watch_item(self, item_id: int) -> WatchItemRecord | None:
         with self._lock:
@@ -502,6 +618,9 @@ class StateDB:
                 )
             row_id = cursor.lastrowid
             assert row_id is not None
+            self._log_write_count += 1
+            if self._log_write_count % self._AUTO_PRUNE_EVERY == 0:
+                self.prune_logs()
             return AuditLogRecord(
                 id=int(row_id),
                 ts=now,

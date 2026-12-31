@@ -475,3 +475,98 @@ def test_conftest_fixtures_work(
     loaded = session_store.load()
     assert loaded is not None
     assert loaded.student_code == "20231000002"
+
+
+def test_db_priority_reorder_update_group_cleanup_and_auto_prune(tmp_path: Path) -> None:
+    # 1. Verify idempotent migration adds priority_order to a legacy watch_items schema
+    legacy_db_path = tmp_path / "legacy.db"
+    with contextlib.closing(sqlite3.connect(legacy_db_path)) as conn, conn:
+        conn.execute(
+            """
+            CREATE TABLE watch_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_code TEXT NOT NULL,
+                teaching_class_id TEXT NOT NULL,
+                course_number TEXT NOT NULL DEFAULT '',
+                course_name TEXT NOT NULL,
+                teacher_name TEXT NOT NULL DEFAULT '',
+                course_type_code TEXT NOT NULL,
+                teaching_place TEXT NOT NULL DEFAULT '',
+                credit TEXT NOT NULL DEFAULT '',
+                conflict_group_id TEXT,
+                status TEXT NOT NULL DEFAULT 'WATCHING',
+                last_remain INTEGER,
+                last_capacity INTEGER,
+                last_checked_at TEXT,
+                last_message TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                confirmed_at TEXT,
+                UNIQUE(batch_code, teaching_class_id)
+            )
+            """
+        )
+
+    db = StateDB(legacy_db_path)
+    db.init_schema()
+    try:
+        item_a = db.upsert_watch_item(
+            batch_code="B1",
+            teaching_class_id="TC_1",
+            course_name="课程A",
+            course_type_code="XGXK",
+        )
+        item_b = db.upsert_watch_item(
+            batch_code="B1",
+            teaching_class_id="TC_2",
+            course_name="课程B",
+            course_type_code="XGXK",
+        )
+        item_c = db.upsert_watch_item(
+            batch_code="B1",
+            teaching_class_id="TC_3",
+            course_name="课程C",
+            course_type_code="XGXK",
+        )
+        assert db.count_active_watching("B1") == 3
+        assert [it.id for it in db.list_watch_items()] == [item_a.id, item_b.id, item_c.id]
+
+        # Reorder reverses priority cleanly
+        reordered = db.reorder_watch_items([item_c.id, item_a.id, item_b.id])
+        assert [it.id for it in reordered] == [item_c.id, item_a.id, item_b.id]
+
+        # Update & clear conflict group
+        updated = db.update_watch_conflict_group(item_a.id, "周一晚组")
+        assert updated is not None
+        assert updated.conflict_group_id == "周一晚组"
+        cleared = db.update_watch_conflict_group(item_a.id, "   ")
+        assert cleared is not None
+        assert cleared.conflict_group_id is None
+
+        # Mark item_b BLOCKED and item_c CONFIRMED; cleanup removes inactive non-confirmed items
+        db.update_watch_status(item_b.id, WatchStatus.BLOCKED, message="容量已满不可选")
+        db.update_watch_status(item_c.id, WatchStatus.CONFIRMED, message="已核实")
+        assert db.count_active_watching("B1") == 1
+
+        removed = db.clear_inactive_watch_items()
+        assert removed == 1
+        remaining_ids = {it.id for it in db.list_watch_items()}
+        assert remaining_ids == {item_a.id, item_c.id}
+
+        # Automatic log pruning fires at 100 writes and removes ancient logs
+        old_ts = (datetime.now(UTC) - timedelta(days=10)).isoformat()
+        with contextlib.closing(sqlite3.connect(legacy_db_path)) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO audit_logs (
+                    ts, level, event_type, teaching_class_id, message, details_json
+                )
+                VALUES (?, 'INFO', 'EXPIRED_ROW', NULL, 'old', '{}')
+                """,
+                (old_ts,),
+            )
+        for i in range(100):
+            db.append_log("INFO", "TICK", f"msg-{i}")
+        recent = db.list_logs(limit=200)
+        assert not any(row.event_type == "EXPIRED_ROW" for row in recent)
+    finally:
+        db.close()

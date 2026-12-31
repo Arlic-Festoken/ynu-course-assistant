@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -19,6 +20,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ynu_course_assistant.config import AppConfig
 from ynu_course_assistant.engine import (
@@ -32,9 +35,11 @@ from ynu_course_assistant.engine import (
     MonitorState,
     PreflightReport,
     RateLimiter,
+    SafetyTelemetry,
     SessionManager,
     SessionNotActiveError,
     SessionSnapshot,
+    TooManySubscribersError,
     run_preflight,
 )
 from ynu_course_assistant.mock_server import (
@@ -67,6 +72,9 @@ logger = logging.getLogger(__name__)
 
 _PREF_POLL_MIN = "poll_interval_min_sec"
 _PREF_POLL_MAX = "poll_interval_max_sec"
+MAX_ACTIVE_WATCH_ITEMS: int = 12
+_DEFAULT_SEARCH_CACHE_TTL_SEC: float = 8.0
+_MAX_SEARCH_CACHE_ENTRIES: int = 32
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _SENSITIVE_FIELD_SUBSTRINGS: tuple[str, ...] = (
     "password",
@@ -159,6 +167,45 @@ class WatchDeleteResponse(BaseModel):
     id: int
 
 
+class WatchUpdateRequest(BaseModel):
+    conflict_group_id: str | None = None
+
+
+class WatchReorderRequest(BaseModel):
+    item_ids: list[int] = Field(min_length=1, max_length=200)
+
+
+class WatchCleanupResponse(BaseModel):
+    removed_count: int
+
+
+class HealthResponse(BaseModel):
+    ok: bool
+    uptime_sec: float
+    mode: str
+    active_watch_count: int
+    max_active_watch_items: int
+    sse_subscribers: int
+    max_sse_subscribers: int
+    safety: SafetyTelemetry
+
+
+class _SseSafeGZipMiddleware:
+    """Apply GZip compression to JSON & static assets while bypassing SSE streams."""
+
+    def __init__(self, app: ASGIApp, minimum_size: int = 1024) -> None:
+        self._raw_app = app
+        self._gzip_app = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            path = str(scope.get("path", "")).rstrip("/") or "/"
+            if path == "/api/events":
+                await self._raw_app(scope, receive, send)
+                return
+        await self._gzip_app(scope, receive, send)
+
+
 class PauseMonitorRequest(BaseModel):
     reason: str = "手动暂停"
 
@@ -168,6 +215,8 @@ class SettingsResponse(BaseModel):
     poll_interval_max_sec: float
     min_request_gap_sec: float
     heartbeat_interval_sec: float
+    max_requests_per_minute: int = 20
+    max_active_watch_items: int = MAX_ACTIVE_WATCH_ITEMS
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -286,10 +335,12 @@ def create_app(
     monitor_verify_interval_sec: float = 1.5,
     security_clock: Callable[[], float] = time.monotonic,
     sse_keepalive_sec: float = 15.0,
+    search_cache_ttl_sec: float = _DEFAULT_SEARCH_CACHE_TTL_SEC,
 ) -> FastAPI:
     """Create the configured FastAPI application with security guards and runtime state."""
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    started_at_monotonic = time.monotonic()
 
     db = StateDB(config.db_path)
     db.init_schema()
@@ -311,7 +362,13 @@ def create_app(
             min_request_gap_sec=config.min_request_gap_sec,
         )
     )
+    client.register_latency_observer(effective_rate_limiter.observe_latency)
     _restore_poll_interval_prefs(db, effective_rate_limiter)
+
+    search_cache: OrderedDict[
+        tuple[int, str, str, str, int, int],
+        tuple[float, CourseSearchPage],
+    ] = OrderedDict()
 
     event_bus = EventBus()
     session_manager = SessionManager(
@@ -402,6 +459,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.runtime = runtime
+    app.add_middleware(_SseSafeGZipMiddleware, minimum_size=1024)
     app.add_middleware(SecurityMiddleware, guard=security)
 
     @app.exception_handler(RequestValidationError)
@@ -426,6 +484,8 @@ def create_app(
             poll_interval_max_sec=effective_rate_limiter.poll_interval_max_sec,
             min_request_gap_sec=effective_rate_limiter.min_request_gap_sec,
             heartbeat_interval_sec=config.heartbeat_interval_sec,
+            max_requests_per_minute=effective_rate_limiter.max_requests_per_minute,
+            max_active_watch_items=MAX_ACTIVE_WATCH_ITEMS,
         )
 
     def _require_active_session_and_batch() -> tuple[Any, SessionSnapshot]:
@@ -437,6 +497,22 @@ def create_app(
         if not snap.batch_code:
             raise HTTPException(status_code=400, detail="当前未选择有效的选课轮次")
         return creds, snap
+
+    @app.get("/api/health", response_model=HealthResponse)
+    async def api_health() -> HealthResponse:
+        mon_snap = monitor.snapshot()
+        return HealthResponse(
+            ok=True,
+            uptime_sec=round(max(0.0, time.monotonic() - started_at_monotonic), 1),
+            mode="mock" if config.mock else "real",
+            active_watch_count=mon_snap.active_watch_count,
+            max_active_watch_items=MAX_ACTIVE_WATCH_ITEMS,
+            sse_subscribers=event_bus.subscriber_count,
+            max_sse_subscribers=event_bus.max_subscribers,
+            safety=effective_rate_limiter.telemetry(
+                paused=mon_snap.state == MonitorState.PAUSED_RATE_LIMITED,
+            ),
+        )
 
     @app.get("/api/preflight", response_model=PreflightReport)
     async def api_preflight() -> PreflightReport:
@@ -496,7 +572,7 @@ def create_app(
         try:
             challenge_id, image_data_url = await session_manager.start_captcha()
         except RateLimitSignal as exc:
-            effective_rate_limiter.record_rate_limit()
+            effective_rate_limiter.record_rate_limit(retry_after_sec=exc.retry_after_sec)
             raise HTTPException(status_code=429, detail=exc.detail) from exc
         except (UpstreamHttpError, YnuProtocolError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -526,7 +602,7 @@ def create_app(
         except AuthExpiredSignal as exc:
             raise HTTPException(status_code=401, detail=exc.detail) from exc
         except RateLimitSignal as exc:
-            effective_rate_limiter.record_rate_limit()
+            effective_rate_limiter.record_rate_limit(retry_after_sec=exc.retry_after_sec)
             raise HTTPException(status_code=429, detail=exc.detail) from exc
         except UpstreamHttpError as exc:
             raise HTTPException(status_code=502, detail=exc.detail) from exc
@@ -580,7 +656,7 @@ def create_app(
             await session_manager.handle_possible_expiry(exc.generation)
             raise HTTPException(status_code=401, detail="登录状态已失效，请重新登录") from exc
         except RateLimitSignal as exc:
-            effective_rate_limiter.record_rate_limit()
+            effective_rate_limiter.record_rate_limit(retry_after_sec=exc.retry_after_sec)
             raise HTTPException(status_code=429, detail=exc.detail) from exc
         except (UpstreamHttpError, YnuProtocolError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -611,7 +687,7 @@ def create_app(
         except BatchNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RateLimitSignal as exc:
-            effective_rate_limiter.record_rate_limit()
+            effective_rate_limiter.record_rate_limit(retry_after_sec=exc.retry_after_sec)
             raise HTTPException(status_code=429, detail=exc.detail) from exc
         except (UpstreamHttpError, YnuProtocolError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -625,13 +701,32 @@ def create_app(
         keyword: str = Query(default=""),
         page: int = Query(default=0, ge=0),
         page_size: int = Query(default=50, ge=1, le=200),
+        force_refresh: bool = Query(default=False),
     ) -> CourseSearchPage:
         try:
             resolved_type = CourseType.from_any(course_type)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        _require_active_session_and_batch()
+        creds_pre, snap_pre = _require_active_session_and_batch()
+        cache_key = (
+            creds_pre.generation,
+            snap_pre.batch_code,
+            resolved_type.code,
+            keyword.strip(),
+            page,
+            page_size,
+        )
+        now_mono = time.monotonic()
+        if not force_refresh and search_cache_ttl_sec > 0.0:
+            cached = search_cache.get(cache_key)
+            if cached is not None:
+                cached_at, cached_page = cached
+                if now_mono - cached_at <= search_cache_ttl_sec:
+                    search_cache.move_to_end(cache_key)
+                    return cached_page
+                search_cache.pop(cache_key, None)
+
         await effective_rate_limiter.acquire("interactive")
         creds, snap = _require_active_session_and_batch()
         try:
@@ -649,13 +744,26 @@ def create_app(
             await session_manager.handle_possible_expiry(exc.generation)
             raise HTTPException(status_code=401, detail="登录状态已失效，请重新登录") from exc
         except RateLimitSignal as exc:
-            effective_rate_limiter.record_rate_limit()
+            effective_rate_limiter.record_rate_limit(retry_after_sec=exc.retry_after_sec)
             raise HTTPException(status_code=429, detail=exc.detail) from exc
         except (UpstreamHttpError, YnuProtocolError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
         session_manager.mark_activity()
         effective_rate_limiter.record_success()
+        if search_cache_ttl_sec > 0.0:
+            live_key = (
+                creds.generation,
+                snap.batch_code,
+                resolved_type.code,
+                keyword.strip(),
+                page,
+                page_size,
+            )
+            search_cache[live_key] = (time.monotonic(), result)
+            search_cache.move_to_end(live_key)
+            while len(search_cache) > _MAX_SEARCH_CACHE_ENTRIES:
+                search_cache.popitem(last=False)
         return result
 
     @app.get("/api/courses/selected", response_model=SelectedCoursesResponse)
@@ -673,7 +781,7 @@ def create_app(
             await session_manager.handle_possible_expiry(exc.generation)
             raise HTTPException(status_code=401, detail="登录状态已失效，请重新登录") from exc
         except RateLimitSignal as exc:
-            effective_rate_limiter.record_rate_limit()
+            effective_rate_limiter.record_rate_limit(retry_after_sec=exc.retry_after_sec)
             raise HTTPException(status_code=429, detail=exc.detail) from exc
         except (UpstreamHttpError, YnuProtocolError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -702,7 +810,7 @@ def create_app(
             await session_manager.handle_possible_expiry(exc.generation)
             raise HTTPException(status_code=401, detail="登录状态已失效，请重新登录") from exc
         except RateLimitSignal as exc:
-            effective_rate_limiter.record_rate_limit()
+            effective_rate_limiter.record_rate_limit(retry_after_sec=exc.retry_after_sec)
             raise HTTPException(status_code=429, detail=exc.detail) from exc
         except (UpstreamHttpError, YnuProtocolError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -755,6 +863,19 @@ def create_app(
                     ),
                 )
 
+        is_new_active_watch = existing is None or existing.status == WatchStatus.REMOVED
+        if (
+            is_new_active_watch
+            and db.count_active_watching(resolved_batch) >= MAX_ACTIVE_WATCH_ITEMS
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"为防止高频请求触发封号或压垮教务系统，同时监控课程上限为 "
+                    f"{MAX_ACTIVE_WATCH_ITEMS} 门，请先移除不需要的课程"
+                ),
+            )
+
         conflict_group_id = (body.conflict_group_id or "").strip() or None
         record = db.upsert_watch_item(
             batch_code=resolved_batch,
@@ -804,6 +925,52 @@ def create_app(
         event_bus.publish_event("monitor_updated", monitor.snapshot().model_dump(mode="json"))
         return WatchDeleteResponse(ok=True, id=item_id)
 
+    @app.patch("/api/watch/{item_id}", response_model=WatchItemRecord)
+    async def api_watch_update(item_id: int, body: WatchUpdateRequest) -> WatchItemRecord:
+        existing = db.get_watch_item(item_id)
+        if existing is None or existing.status == WatchStatus.REMOVED:
+            raise HTTPException(status_code=404, detail="监控项不存在")
+        updated = db.update_watch_conflict_group(item_id, body.conflict_group_id)
+        assert updated is not None
+        db.append_log(
+            level="INFO",
+            event_type="watch_updated",
+            message=(
+                f"已更新冲突组：{updated.course_name} -> "
+                f"{updated.conflict_group_id or '无冲突组'}"
+            ),
+            teaching_class_id=updated.teaching_class_id,
+            details={"id": updated.id, "conflict_group_id": updated.conflict_group_id},
+        )
+        event_bus.publish_event("watch_updated", updated.model_dump(mode="json"))
+        return updated
+
+    @app.post("/api/watch/reorder", response_model=WatchListResponse)
+    async def api_watch_reorder(body: WatchReorderRequest) -> WatchListResponse:
+        items = db.reorder_watch_items(body.item_ids)
+        event_bus.publish_event(
+            "watch_reordered",
+            {"items": [item.model_dump(mode="json") for item in items]},
+        )
+        return WatchListResponse(items=items)
+
+    @app.post("/api/watch/cleanup", response_model=WatchCleanupResponse)
+    async def api_watch_cleanup() -> WatchCleanupResponse:
+        removed_count = db.clear_inactive_watch_items()
+        if removed_count > 0:
+            db.append_log(
+                level="INFO",
+                event_type="watch_cleaned",
+                message=f"已一键清理 {removed_count} 条已停/不可选/旧批次记录",
+                details={"removed_count": removed_count},
+            )
+            event_bus.publish_event(
+                "watch_reordered",
+                {"items": [item.model_dump(mode="json") for item in db.list_watch_items()]},
+            )
+            event_bus.publish_event("monitor_updated", monitor.snapshot().model_dump(mode="json"))
+        return WatchCleanupResponse(removed_count=removed_count)
+
     @app.post("/api/watch/{item_id}/retry", response_model=WatchItemRecord)
     async def api_watch_retry(item_id: int) -> WatchItemRecord:
         existing = db.get_watch_item(item_id)
@@ -815,6 +982,17 @@ def create_app(
             raise HTTPException(
                 status_code=409,
                 detail="该课程所属选课轮次与当前活动轮次不一致，无法恢复监控",
+            )
+        if (
+            existing.status != WatchStatus.WATCHING
+            and db.count_active_watching(active_batch) >= MAX_ACTIVE_WATCH_ITEMS
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"同时监控课程已达安全上限（{MAX_ACTIVE_WATCH_ITEMS} 门），"
+                    "请先移除部分监控项后再恢复"
+                ),
             )
 
         if existing.status == WatchStatus.CONFIRMED:
@@ -911,8 +1089,16 @@ def create_app(
 
     @app.get("/api/events")
     async def api_events(request: Request) -> StreamingResponse:
+        try:
+            subscription = event_bus.subscribe()
+        except TooManySubscribersError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="实时事件连接数已达上限，请关闭多余标签页后重试",
+            ) from exc
+
         async def _event_stream() -> AsyncIterator[str]:
-            async with event_bus.subscribe() as subscription:
+            async with subscription:
                 snapshot_event = AppEvent(
                     type="snapshot",
                     payload={
@@ -997,18 +1183,23 @@ __all__ = [
     "AppRuntime",
     "BatchesResponse",
     "CaptchaResponse",
+    "HealthResponse",
     "LanAuthRequest",
     "LanAuthResponse",
     "LanAuthStatusResponse",
     "LoginRequest",
     "LogsResponse",
+    "MAX_ACTIVE_WATCH_ITEMS",
     "PauseMonitorRequest",
     "SelectBatchRequest",
     "SelectedCoursesResponse",
     "SettingsResponse",
     "SettingsUpdateRequest",
+    "WatchCleanupResponse",
     "WatchCreateRequest",
     "WatchDeleteResponse",
     "WatchListResponse",
+    "WatchReorderRequest",
+    "WatchUpdateRequest",
     "create_app",
 ]

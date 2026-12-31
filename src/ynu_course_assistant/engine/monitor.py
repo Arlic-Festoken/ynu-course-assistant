@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict
 
 from ynu_course_assistant.config import AppConfig
 from ynu_course_assistant.engine.notifier import EventBus
-from ynu_course_assistant.engine.rate_limiter import RateLimiter
+from ynu_course_assistant.engine.rate_limiter import RateLimiter, SafetyTelemetry
 from ynu_course_assistant.engine.session_manager import (
     SessionManager,
     SessionNotActiveError,
@@ -121,6 +121,7 @@ class MonitorSnapshot(BaseModel):
     cycles_completed: int
     next_poll_in_sec: float | None
     backoff_until: str | None
+    safety: SafetyTelemetry | None = None
 
 
 class _CycleOutcome(Enum):
@@ -229,6 +230,9 @@ class CourseMonitor:
             cycles_completed=self._cycles_completed,
             next_poll_in_sec=next_poll_in_sec,
             backoff_until=self._backoff_until,
+            safety=self._rate_limiter.telemetry(
+                paused=self._state == MonitorState.PAUSED_RATE_LIMITED,
+            ),
         )
 
     def _emit_monitor_updated(self) -> None:
@@ -550,7 +554,9 @@ class CourseMonitor:
     async def _handle_rate_limit(self, exc: RateLimitSignal) -> _CycleOutcome:
         if self._cancel_event.is_set():
             return _CycleOutcome.STOPPED
-        should_pause, backoff_sec = self._rate_limiter.record_rate_limit()
+        should_pause, backoff_sec = self._rate_limiter.record_rate_limit(
+            retry_after_sec=exc.retry_after_sec,
+        )
         details: dict[str, Any] = {
             "status_code": exc.status_code,
             "detail": exc.detail,
@@ -1045,6 +1051,27 @@ class CourseMonitor:
 
                 matched_course = matched_by_tc_id.get(fresh.teaching_class_id)
                 if matched_course is None:
+                    missing_msg = "本轮未在选课列表查到该教学班，继续监控"
+                    changed_missing = fresh.last_message != missing_msg
+                    self._db.update_watch_status(
+                        fresh.id,
+                        WatchStatus.WATCHING,
+                        message=missing_msg,
+                        remain=fresh.last_remain,
+                        capacity=fresh.last_capacity,
+                    )
+                    if changed_missing:
+                        self._db.append_log(
+                            level="WARN",
+                            event_type="course_not_found_in_query",
+                            message=(
+                                f"本轮查询未匹配到目标教学班：{fresh.course_name} "
+                                f"({fresh.teaching_class_id})"
+                            ),
+                            teaching_class_id=fresh.teaching_class_id,
+                            details={"watch_item_id": fresh.id, "query_key": query_key},
+                        )
+                        self._emit_watch_updated(fresh.id)
                     continue
 
                 seat_changed = (

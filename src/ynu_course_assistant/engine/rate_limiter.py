@@ -6,18 +6,47 @@ import heapq
 import math
 import random
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
+from pydantic import BaseModel, ConfigDict
+
 Priority = Literal["interactive", "monitor"]
+SafetyLevel = Literal["safe", "throttled", "paused"]
 
 MIN_POLL_INTERVAL_SEC: float = 5.0
 MAX_POLL_INTERVAL_MIN_SEC: float = 120.0
 MAX_POLL_INTERVAL_MAX_SEC: float = 300.0
 MIN_REQUEST_GAP_FLOOR_SEC: float = 2.0
+MAX_EFFECTIVE_GAP_SEC: float = 15.0
 BACKOFF_STEPS_SEC: tuple[float, float, float] = (30.0, 60.0, 120.0)
+MAX_RETRY_AFTER_CLAMP_SEC: float = 600.0
 SERVER_ERROR_BACKOFF_THRESHOLD: int = 3
+DEFAULT_MAX_REQUESTS_PER_MINUTE: int = 20
+MIN_MAX_REQUESTS_PER_MINUTE: int = 6
+MAX_MAX_REQUESTS_PER_MINUTE: int = 25
+ROLLING_WINDOW_SEC: float = 60.0
+_LATENCY_EWMA_ALPHA: float = 0.3
+_LATENCY_SLOW_MS: float = 2000.0
+_LATENCY_VERY_SLOW_MS: float = 4000.0
+
+
+class SafetyTelemetry(BaseModel):
+    """Live anti-ban & anti-DDoS protection telemetry exposed to the UI."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    requests_last_minute: int
+    max_requests_per_minute: int
+    min_request_gap_sec: float
+    effective_min_gap_sec: float
+    adaptive_multiplier: float
+    avg_latency_ms: float | None
+    consecutive_rate_limits: int
+    consecutive_server_errors: int
+    safety_level: SafetyLevel
 
 _PRIORITY_RANK: dict[str, int] = {
     "interactive": 0,
@@ -61,6 +90,17 @@ def _validate_min_request_gap(gap_sec: float) -> float:
     return gap
 
 
+def _validate_max_requests_per_minute(limit: int) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError(f"max_requests_per_minute must be an integer, got {limit!r}")
+    if not (MIN_MAX_REQUESTS_PER_MINUTE <= limit <= MAX_MAX_REQUESTS_PER_MINUTE):
+        raise ValueError(
+            "max_requests_per_minute must be within "
+            f"[{MIN_MAX_REQUESTS_PER_MINUTE}, {MAX_MAX_REQUESTS_PER_MINUTE}], got {limit}"
+        )
+    return limit
+
+
 @dataclass(order=True)
 class _Waiter:
     priority_rank: int
@@ -82,21 +122,27 @@ class RateLimiter:
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rng: Callable[[float, float], float] = random.uniform,
+        *,
+        max_requests_per_minute: int = DEFAULT_MAX_REQUESTS_PER_MINUTE,
     ) -> None:
         lo, hi = _validate_poll_intervals(poll_interval_min_sec, poll_interval_max_sec)
         gap = _validate_min_request_gap(min_request_gap_sec)
+        rpm = _validate_max_requests_per_minute(max_requests_per_minute)
 
         self._poll_interval_min_sec: float = lo
         self._poll_interval_max_sec: float = hi
         self._min_request_gap_sec: float = gap
+        self._max_requests_per_minute: int = rpm
         self._clock: Callable[[], float] = clock
         self._sleeper: Callable[[float], Awaitable[None]] = sleeper
         self._rng: Callable[[float, float], float] = rng
 
         self._consecutive_rate_limits: int = 0
         self._consecutive_server_errors: int = 0
+        self._latency_ewma_ms: float | None = None
 
         self._last_grant_at: float | None = None
+        self._grant_history: deque[float] = deque()
         self._seq: int = 0
         self._waiters: list[_Waiter] = []
         self._inflight_waiter: _Waiter | None = None
@@ -122,6 +168,87 @@ class RateLimiter:
     def consecutive_server_errors(self) -> int:
         return self._consecutive_server_errors
 
+    @property
+    def max_requests_per_minute(self) -> int:
+        return self._max_requests_per_minute
+
+    @property
+    def avg_latency_ms(self) -> float | None:
+        if self._latency_ewma_ms is None:
+            return None
+        return round(self._latency_ewma_ms, 1)
+
+    @property
+    def adaptive_multiplier(self) -> float:
+        """Automatic slowdown factor when upstream is slow or returning repeated errors."""
+        if self._consecutive_rate_limits >= 1:
+            return 2.5
+        if self._consecutive_server_errors >= SERVER_ERROR_BACKOFF_THRESHOLD or (
+            self._latency_ewma_ms is not None and self._latency_ewma_ms > _LATENCY_VERY_SLOW_MS
+        ):
+            return 2.0
+        if self._consecutive_server_errors >= 2 or (
+            self._latency_ewma_ms is not None and self._latency_ewma_ms > _LATENCY_SLOW_MS
+        ):
+            return 1.5
+        return 1.0
+
+    @property
+    def effective_min_gap_sec(self) -> float:
+        return min(
+            MAX_EFFECTIVE_GAP_SEC,
+            round(self._min_request_gap_sec * self.adaptive_multiplier, 3),
+        )
+
+    def _prune_grant_history(self, now: float) -> None:
+        cutoff = now - ROLLING_WINDOW_SEC
+        while self._grant_history and self._grant_history[0] <= cutoff:
+            self._grant_history.popleft()
+
+    @property
+    def requests_last_minute(self) -> int:
+        now = self._clock()
+        self._prune_grant_history(now)
+        return len(self._grant_history)
+
+    def observe_latency(self, latency_ms: float) -> None:
+        """Update EWMA upstream response latency used for adaptive throttling."""
+        if isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float)):
+            return
+        numeric = float(latency_ms)
+        if not math.isfinite(numeric) or numeric < 0.0:
+            return
+        if self._latency_ewma_ms is None:
+            self._latency_ewma_ms = numeric
+        else:
+            self._latency_ewma_ms = (
+                _LATENCY_EWMA_ALPHA * numeric
+                + (1.0 - _LATENCY_EWMA_ALPHA) * self._latency_ewma_ms
+            )
+
+    def telemetry(self, *, paused: bool = False) -> SafetyTelemetry:
+        """Return a live secret-free snapshot of rate-limit & server-protection health."""
+        mult = self.adaptive_multiplier
+        req_count = self.requests_last_minute
+        level: SafetyLevel
+        if paused:
+            level = "paused"
+        elif mult > 1.0 or req_count >= int(self._max_requests_per_minute * 0.8):
+            level = "throttled"
+        else:
+            level = "safe"
+        return SafetyTelemetry(
+            requests_last_minute=req_count,
+            max_requests_per_minute=self._max_requests_per_minute,
+            min_request_gap_sec=self._min_request_gap_sec,
+            effective_min_gap_sec=self.effective_min_gap_sec,
+            adaptive_multiplier=mult,
+            avg_latency_ms=self.avg_latency_ms,
+            consecutive_rate_limits=self._consecutive_rate_limits,
+            consecutive_server_errors=self._consecutive_server_errors,
+            safety_level=level,
+        )
+
     def update_intervals(self, min_sec: float, max_sec: float) -> None:
         """Validate and update randomized polling interval bounds."""
         lo, hi = _validate_poll_intervals(min_sec, max_sec)
@@ -129,23 +256,34 @@ class RateLimiter:
         self._poll_interval_max_sec = hi
 
     def next_cycle_delay(self) -> float:
-        """Return a randomized delay in [poll_interval_min_sec, poll_interval_max_sec]."""
+        """Return a randomized delay scaled by adaptive server-load throttling."""
         raw = float(self._rng(self._poll_interval_min_sec, self._poll_interval_max_sec))
         if not math.isfinite(raw):
-            return self._poll_interval_min_sec
-        return min(max(raw, self._poll_interval_min_sec), self._poll_interval_max_sec)
+            base = self._poll_interval_min_sec
+        else:
+            base = min(max(raw, self._poll_interval_min_sec), self._poll_interval_max_sec)
+        scaled = base * self.adaptive_multiplier
+        return min(max(scaled, self._poll_interval_min_sec), MAX_POLL_INTERVAL_MAX_SEC)
 
     def record_success(self) -> None:
         """Reset consecutive rate-limit and server-error counters after a healthy response."""
         self._consecutive_rate_limits = 0
         self._consecutive_server_errors = 0
 
-    def record_rate_limit(self) -> tuple[bool, float]:
+    def record_rate_limit(self, retry_after_sec: float | None = None) -> tuple[bool, float]:
         """Record a 429/WAF rate-limit response and return (should_pause_circuit, backoff_sec)."""
         self._consecutive_rate_limits += 1
         step_idx = min(self._consecutive_rate_limits - 1, len(BACKOFF_STEPS_SEC) - 1)
         should_pause = self._consecutive_rate_limits >= len(BACKOFF_STEPS_SEC)
-        return (should_pause, BACKOFF_STEPS_SEC[step_idx])
+        backoff = BACKOFF_STEPS_SEC[step_idx]
+        if (
+            retry_after_sec is not None
+            and not isinstance(retry_after_sec, bool)
+            and math.isfinite(retry_after_sec)
+            and retry_after_sec > 0.0
+        ):
+            backoff = max(backoff, min(float(retry_after_sec), MAX_RETRY_AFTER_CLAMP_SEC))
+        return (should_pause, backoff)
 
     def record_server_error(self) -> tuple[bool, float]:
         """Record a 5xx/timeout error and return (should_pause_circuit, backoff_sec)."""
@@ -162,17 +300,29 @@ class RateLimiter:
         self._consecutive_rate_limits = 0
         self._consecutive_server_errors = 0
 
+    def _record_grant(self, now: float) -> None:
+        self._last_grant_at = now
+        self._prune_grant_history(now)
+        self._grant_history.append(now)
+
     def _remaining_gap(self) -> float:
-        if self._last_grant_at is None:
-            return 0.0
         now = self._clock()
-        elapsed = now - self._last_grant_at
-        if elapsed >= self._min_request_gap_sec:
-            return 0.0
-        return max(
-            (self._last_grant_at + self._min_request_gap_sec) - now,
-            self._min_request_gap_sec - elapsed,
-        )
+        self._prune_grant_history(now)
+        spacing_wait = 0.0
+        eff_gap = self.effective_min_gap_sec
+        if self._last_grant_at is not None:
+            elapsed = now - self._last_grant_at
+            if elapsed < eff_gap:
+                spacing_wait = max(
+                    (self._last_grant_at + eff_gap) - now,
+                    eff_gap - elapsed,
+                )
+
+        budget_wait = 0.0
+        if len(self._grant_history) >= self._max_requests_per_minute:
+            oldest = self._grant_history[0]
+            budget_wait = max(0.0, (oldest + ROLLING_WINDOW_SEC) - now)
+        return max(spacing_wait, budget_wait)
 
     @staticmethod
     def _is_waiter_dead(waiter: _Waiter) -> bool:
@@ -327,7 +477,7 @@ class RateLimiter:
             and (self._drain_task is None or self._drain_task.done())
             and self._remaining_gap() <= 0.0
         ):
-            self._last_grant_at = self._clock()
+            self._record_grant(self._clock())
             return
 
         loop = asyncio.get_running_loop()
@@ -361,5 +511,7 @@ class RateLimiter:
 
         # Synchronous grant completion: record timestamp and release _drain_queue
         # with zero further awaits so the caller runs immediately at this timestamp.
-        self._last_grant_at = self._clock()
-        self._settle_waiter(waiter)
+        try:
+            self._record_grant(self._clock())
+        finally:
+            self._settle_waiter(waiter)

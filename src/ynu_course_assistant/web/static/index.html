@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
+  <script src="/static/theme-init.js"></script>
   <title>云南大学本科生选课助手</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234338ca'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='16' font-family='sans-serif' font-weight='700' fill='%23ffffff'%3E云%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/app.css">
@@ -291,6 +292,12 @@
         <div class="wb-bar-monitor">
           <div class="monitor-status-group">
             <span id="monitor-state-pill" class="pill pill-slate">空闲</span>
+            <span
+              id="monitor-safety-pill"
+              class="pill pill-emerald safety-pill"
+              title="礼貌限速与自适应防封保护状态"
+            >安全护盾 · 0/20次/分</span>
+            <span id="monitor-countdown-badge" class="mono-badge" hidden></span>
             <span class="monitor-stat">轮询 <strong id="monitor-cycles" class="mono-text">0</strong> 轮</span>
             <span class="monitor-stat">监控中 <strong id="monitor-active-count" class="mono-text">0</strong> 门</span>
             <span class="monitor-stat">已抢到 <strong id="monitor-confirmed-count" class="mono-text">0</strong> 门</span>
@@ -354,10 +361,44 @@
                     name="keyword"
                     type="search"
                     enterkeyhint="search"
-                    placeholder="输入课程名称、课程号或教师姓名（留空查当前类别）"
+                    placeholder="输入课程名称、课程号或教师姓名（留空查当前类别，按 / 快速聚焦）"
                   >
                   <button type="submit" id="search-submit-btn" class="btn btn-primary btn-sm">查询课程</button>
+                  <button
+                    type="button"
+                    id="search-force-refresh-btn"
+                    class="btn btn-secondary btn-sm"
+                    title="绕过 8 秒本地缓存，直接从教务系统拉取最新余量"
+                  >强制刷新</button>
                 </form>
+
+                <div class="search-client-filters" role="region" aria-label="本地即时筛选与排序">
+                  <div class="filter-toggles">
+                    <label class="filter-toggle" for="filter-only-available">
+                      <input type="checkbox" id="filter-only-available">
+                      <span>仅看有余量</span>
+                    </label>
+                    <label class="filter-toggle" for="filter-hide-conflict">
+                      <input type="checkbox" id="filter-hide-conflict">
+                      <span>隐藏时间冲突</span>
+                    </label>
+                    <label class="filter-toggle" for="filter-hide-watched">
+                      <input type="checkbox" id="filter-hide-watched">
+                      <span>隐藏已在待抢</span>
+                    </label>
+                  </div>
+                  <div class="filter-sort-wrap">
+                    <label for="search-sort-select" class="filter-sort-label">排序</label>
+                    <select id="search-sort-select" class="sort-select" aria-label="查询结果本地排序">
+                      <option value="default">默认顺序</option>
+                      <option value="remain_desc">余量优先</option>
+                      <option value="name_asc">课程名称</option>
+                    </select>
+                    <span class="kbd-hint" aria-hidden="true">
+                      <kbd>/</kbd> 搜索 · <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 页签
+                    </span>
+                  </div>
+                </div>
               </div>
 
               <div class="panel-meta-row">
@@ -404,13 +445,23 @@
 
               <div class="panel-meta-row">
                 <div class="watch-summary-pills">
+                  <span id="watch-quota-pill" class="pill pill-indigo">监控配额 <strong id="watch-stat-quota" class="mono-text">0 / 12</strong></span>
                   <span class="pill pill-amber">监控中 <strong id="watch-stat-watching" class="mono-text">0</strong></span>
                   <span class="pill pill-emerald">已抢到 <strong id="watch-stat-confirmed" class="mono-text">0</strong></span>
                   <span class="pill pill-slate">同组已停 <strong id="watch-stat-retired" class="mono-text">0</strong></span>
                   <span class="pill pill-rose">不可选 <strong id="watch-stat-blocked" class="mono-text">0</strong></span>
                   <span class="pill pill-slate">旧批次 <strong id="watch-stat-stale" class="mono-text">0</strong></span>
                 </div>
-                <button type="button" id="watch-refresh-btn" class="btn btn-secondary btn-sm">刷新待抢清单</button>
+                <div class="watch-toolbar-actions">
+                  <button
+                    type="button"
+                    id="watch-cleanup-btn"
+                    class="btn btn-ghost btn-sm"
+                    title="移除旧批次、同组已停与不可选条目（不会影响监控中与已抢到课程）"
+                    disabled
+                  >清理非监控项</button>
+                  <button type="button" id="watch-refresh-btn" class="btn btn-secondary btn-sm">刷新待抢清单</button>
+                </div>
               </div>
 
               <div tabindex="0" role="region" aria-labelledby="watch-table-caption" class="table-wrapper">
@@ -418,7 +469,7 @@
                   <caption id="watch-table-caption" class="sr-only">待抢课程监控清单</caption>
                   <thead>
                     <tr>
-                      <th scope="col">课程名称 / 类别</th>
+                      <th scope="col">优先级 / 课程名称</th>
                       <th scope="col">教师 / 地点</th>
                       <th scope="col">互斥组</th>
                       <th scope="col">最新余量</th>
@@ -685,17 +736,26 @@
     </form>
   </dialog>
 
-  <!-- ==================== MODAL 4: POLLING SETTINGS ==================== -->
+  <!-- ==================== MODAL 4: POLLING SETTINGS & PREFERENCES ==================== -->
   <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-title" class="app-dialog">
     <div class="dialog-header">
-      <h1 id="settings-title" class="dialog-title">轮询节奏与礼貌限速设置</h1>
+      <h1 id="settings-title" class="dialog-title">轮询节奏与界面偏好</h1>
       <button type="button" id="settings-close-x" class="btn btn-ghost btn-xs" aria-label="关闭弹窗">关闭</button>
     </div>
     <p class="dialog-desc">
-      每轮监控结束后会按以下区间随机抖动等待，保护账号与教务系统稳定运行。
+      每轮监控结束后按随机抖动区间等待，同时配合每分钟请求预算与响应延迟自适应降速，保护账号与教务系统稳定。
     </p>
     <div id="settings-error" class="inline-notice notice-danger" role="alert" hidden></div>
     <form id="settings-form" class="dialog-form">
+      <div class="preset-section">
+        <span class="preset-label">安全推荐节奏预设</span>
+        <div class="preset-row" role="group" aria-label="轮询节奏推荐预设">
+          <button type="button" class="preset-btn" data-min="15" data-max="25">极稳捡漏 15–25s</button>
+          <button type="button" class="preset-btn" data-min="10" data-max="18">标准均衡 10–18s</button>
+          <button type="button" class="preset-btn" data-min="6" data-max="10">积极监控 6–10s</button>
+        </div>
+      </div>
+
       <div class="form-grid-2">
         <div class="form-field">
           <label for="settings-min-sec">最短轮询间隔（秒，5–120）</label>
@@ -730,14 +790,52 @@
           <dd><span id="settings-min-gap" class="mono-badge">2.0s</span></dd>
         </div>
         <div class="kv-row">
+          <dt>60 秒滑动请求预算上限</dt>
+          <dd><span id="settings-max-rpm" class="mono-badge">20 次/分</span></dd>
+        </div>
+        <div class="kv-row">
+          <dt>同时监控课程数量上限</dt>
+          <dd><span id="settings-max-watch" class="mono-badge">12 门</span></dd>
+        </div>
+        <div class="kv-row">
           <dt>后台空闲心跳周期</dt>
           <dd><span id="settings-heartbeat" class="mono-badge">60.0s</span></dd>
         </div>
       </dl>
 
+      <hr class="settings-divider">
+
+      <fieldset class="pref-fieldset">
+        <legend class="pref-legend">外观主题（仅保存在本浏览器）</legend>
+        <div class="theme-segmented" role="radiogroup" aria-label="界面颜色主题">
+          <label class="theme-option">
+            <input type="radio" name="theme_mode" value="system" id="theme-radio-system" checked>
+            <span id="theme-system-label">跟随系统</span>
+          </label>
+          <label class="theme-option">
+            <input type="radio" name="theme_mode" value="light" id="theme-radio-light">
+            <span>浅色</span>
+          </label>
+          <label class="theme-option">
+            <input type="radio" name="theme_mode" value="dark" id="theme-radio-dark">
+            <span>深色</span>
+          </label>
+        </div>
+      </fieldset>
+
+      <div class="pref-row">
+        <div>
+          <p class="pref-title">系统桌面弹窗提醒</p>
+          <p id="settings-notify-hint" class="helper-text">抢到课程、会话过期或限流暂停时发送浏览器桌面通知。</p>
+        </div>
+        <button type="button" id="settings-notify-btn" class="btn btn-secondary btn-sm" aria-pressed="false">
+          已关闭
+        </button>
+      </div>
+
       <div class="dialog-actions dialog-actions-split">
-        <button type="button" id="settings-cancel-btn" class="btn btn-secondary">取消</button>
-        <button type="submit" id="settings-save-btn" class="btn btn-primary">保存设置</button>
+        <button type="button" id="settings-cancel-btn" class="btn btn-secondary">关闭</button>
+        <button type="submit" id="settings-save-btn" class="btn btn-primary">保存轮询设置</button>
       </div>
     </form>
   </dialog>

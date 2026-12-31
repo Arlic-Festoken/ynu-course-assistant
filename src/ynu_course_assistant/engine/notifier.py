@@ -11,6 +11,11 @@ from typing import Any, Protocol, runtime_checkable
 from pydantic import BaseModel, Field
 
 DEFAULT_EVENT_QUEUE_SIZE: int = 100
+DEFAULT_MAX_SUBSCRIBERS: int = 12
+
+
+class TooManySubscribersError(Exception):
+    """Raised when active SSE subscriber count reaches the safe concurrency cap."""
 
 
 def _utc_now_iso() -> str:
@@ -137,13 +142,25 @@ class EventSubscription(AsyncIterator[AppEvent]):
 class EventBus:
     """In-memory bounded fan-out event bus for Server-Sent Events (SSE)."""
 
-    def __init__(self, *, max_queue_size: int = DEFAULT_EVENT_QUEUE_SIZE) -> None:
+    def __init__(
+        self,
+        *,
+        max_queue_size: int = DEFAULT_EVENT_QUEUE_SIZE,
+        max_subscribers: int = DEFAULT_MAX_SUBSCRIBERS,
+    ) -> None:
         if max_queue_size < 1:
             raise ValueError(f"max_queue_size must be >= 1, got {max_queue_size}")
+        if max_subscribers < 1:
+            raise ValueError(f"max_subscribers must be >= 1, got {max_subscribers}")
         self._max_queue_size = max_queue_size
+        self._max_subscribers = max_subscribers
         self._subscribers: set[asyncio.Queue[AppEvent]] = set()
         self._closed = False
         self._close_event = asyncio.Event()
+
+    @property
+    def max_subscribers(self) -> int:
+        return self._max_subscribers
 
     @property
     def subscriber_count(self) -> int:
@@ -195,6 +212,10 @@ class EventBus:
                 self._close_event,
                 already_closed=True,
             )
+        if len(self._subscribers) >= self._max_subscribers:
+            raise TooManySubscribersError(
+                f"Active SSE subscriber limit reached ({self._max_subscribers})"
+            )
         self._subscribers.add(queue)
         return EventSubscription(self, queue, self._close_event)
 
@@ -210,7 +231,9 @@ class EventBus:
 __all__ = [
     "AppEvent",
     "DEFAULT_EVENT_QUEUE_SIZE",
+    "DEFAULT_MAX_SUBSCRIBERS",
     "EventBus",
     "EventSubscription",
     "Notifier",
+    "TooManySubscribersError",
 ]

@@ -29,7 +29,13 @@ from ynu_course_assistant.engine import MonitorState
 from ynu_course_assistant.engine.rate_limiter import Priority, RateLimiter
 from ynu_course_assistant.mock_server import VALID_MOCK_CAPTCHA
 from ynu_course_assistant.storage.db import StateDB, WatchStatus
-from ynu_course_assistant.web import create_app
+from ynu_course_assistant.web import (
+    MAX_ACTIVE_WATCH_ITEMS,
+    SECURITY_RESPONSE_HEADERS,
+    LanAuthGuard,
+    SecurityMiddleware,
+    create_app,
+)
 
 
 class _RecordingRateLimiter(RateLimiter):
@@ -1246,3 +1252,257 @@ async def test_lifespan_prunes_logs_wires_heartbeat_guard_and_hardens_cli_securi
     srv = GracefulUvicornServer(uv_cfg, _BrokenBus())  # type: ignore[arg-type]
     srv.handle_exit(signal.SIGINT, None)
     assert srv.should_exit is True
+
+
+async def test_security_headers_body_cap_csrf_origin_and_lan_flood_guard(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    cfg = AppConfig(data_dir=tmp_data_dir, mock=True, lan=False)
+    limiter = _RecordingRateLimiter()
+    async with _running_app(cfg, rate_limiter=limiter) as app:
+        async with _make_client(app) as client:
+            # 1. Security headers present on HTML and JSON responses
+            html_resp = await client.get("/")
+            assert html_resp.status_code == 200
+            for raw_name, raw_expected in SECURITY_RESPONSE_HEADERS:
+                assert html_resp.headers.get(raw_name.decode("ascii")) == raw_expected.decode(
+                    "ascii"
+                )
+
+            json_resp = await client.get("/api/health")
+            assert json_resp.status_code == 200
+            assert json_resp.headers.get("x-frame-options") == "DENY"
+            assert json_resp.headers.get("x-content-type-options") == "nosniff"
+            assert "default-src 'self'" in json_resp.headers.get("content-security-policy", "")
+
+            # 2. Cross-origin Origin header rejected on state-changing requests (CSRF defense)
+            bad_origin = await client.post(
+                "/api/monitor/pause",
+                headers={"Origin": "https://evil.example"},
+                json={"reason": "csrf"},
+            )
+            assert bad_origin.status_code == 403
+
+            # Same-origin Origin header succeeds
+            good_origin = await client.post(
+                "/api/monitor/pause",
+                headers={"Origin": "http://127.0.0.1:8765"},
+                json={"reason": "same-origin"},
+            )
+            assert good_origin.status_code == 200
+
+            # 3. Oversized request body (> 64 KiB) rejected with 413 via Content-Length
+            oversized = await client.post(
+                "/api/monitor/pause",
+                content=b'{"reason":"' + (b"a" * 70_000) + b'"}',
+                headers={"Content-Type": "application/json"},
+            )
+            assert oversized.status_code == 413
+
+        # 4. Oversized streamed request body without Content-Length also returns 413
+        chunks = [b"x" * 20_000 for _ in range(5)]
+        chunk_idx = 0
+
+        async def _chunked_receive() -> dict[str, Any]:
+            nonlocal chunk_idx
+            if chunk_idx < len(chunks):
+                body_part = chunks[chunk_idx]
+                chunk_idx += 1
+                return {
+                    "type": "http.request",
+                    "body": body_part,
+                    "more_body": chunk_idx < len(chunks),
+                }
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        captured_status = 0
+
+        async def _capture_send(message: dict[str, Any]) -> None:
+            nonlocal captured_status
+            if message["type"] == "http.response.start":
+                captured_status = int(message["status"])
+
+        await app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/monitor/pause",
+                "raw_path": b"/api/monitor/pause",
+                "query_string": b"",
+                "headers": [
+                    (b"host", b"127.0.0.1:8765"),
+                    (b"content-type", b"application/json"),
+                ],
+                "client": ("127.0.0.1", 54321),
+                "server": ("127.0.0.1", 8765),
+            },
+            _chunked_receive,
+            _capture_send,
+        )
+        assert captured_status == 413
+
+    # 5. Non-loopback LAN flood guard caps requests per minute with 429 + Retry-After
+    now = 500.0
+    lan_cfg = AppConfig(
+        data_dir=tmp_data_dir,
+        mock=True,
+        lan=True,
+        host="0.0.0.0",
+    )
+    tight_guard = LanAuthGuard(lan_cfg, pin="654321", clock=lambda: now, max_lan_rpm=10)
+
+    async def _ok_app(scope: Any, receive: Any, send: Any) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b'{"ok":true}'})
+
+    mw = SecurityMiddleware(_ok_app, tight_guard)
+    lan_headers = [(b"host", b"192.168.1.20:8765")]
+    for _ in range(10):
+        code, _ = await _send_raw_asgi_http(
+            mw,
+            path="/api/lan-auth/status",
+            headers=lan_headers,
+            client=("192.168.1.88", 50000),
+        )
+        assert code == 200
+
+    blocked_code, blocked_body = await _send_raw_asgi_http(
+        mw,
+        path="/api/lan-auth/status",
+        headers=lan_headers,
+        client=("192.168.1.88", 50000),
+    )
+    assert blocked_code == 429
+    assert "过于频繁" in blocked_body.decode("utf-8")
+
+    # Loopback client is unaffected by non-loopback LAN IP flood limit
+    local_code, _ = await _send_raw_asgi_http(
+        mw,
+        path="/api/lan-auth/status",
+        headers=[(b"host", b"127.0.0.1:8765")],
+        client=("127.0.0.1", 50001),
+    )
+    assert local_code == 200
+
+
+async def test_health_search_cache_watch_cap_ergonomics_gzip_and_sse_limit(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    cfg = AppConfig(data_dir=tmp_data_dir, mock=True, lan=False)
+    limiter = _RecordingRateLimiter()
+    async with _running_app(cfg, rate_limiter=limiter) as app:
+        runtime = app.state.runtime
+        async with _make_client(app) as client:
+            await _login_via_api(client)
+
+            # 1. /api/health & /api/settings expose safety guardrails
+            health = (await client.get("/api/health")).json()
+            assert health["ok"] is True
+            assert health["mode"] == "mock"
+            assert health["max_active_watch_items"] == MAX_ACTIVE_WATCH_ITEMS
+            assert health["max_sse_subscribers"] == runtime.event_bus.max_subscribers
+            assert health["safety"]["max_requests_per_minute"] == 20
+
+            settings = (await client.get("/api/settings")).json()
+            assert settings["max_requests_per_minute"] == 20
+            assert settings["max_active_watch_items"] == MAX_ACTIVE_WATCH_ITEMS
+
+            # 2. Search cache avoids redundant upstream calls until force_refresh=true
+            before_acquires = len(limiter.acquire_log)
+            r1 = await client.get(
+                "/api/courses/search",
+                params={"course_type": "TJKC", "keyword": ""},
+            )
+            assert r1.status_code == 200
+            after_first = len(limiter.acquire_log)
+            assert after_first == before_acquires + 1
+
+            r2 = await client.get(
+                "/api/courses/search",
+                params={"course_type": "TJKC", "keyword": ""},
+            )
+            assert r2.status_code == 200
+            assert len(limiter.acquire_log) == after_first  # served from 8s cache
+
+            r3 = await client.get(
+                "/api/courses/search",
+                params={"course_type": "TJKC", "keyword": "", "force_refresh": "true"},
+            )
+            assert r3.status_code == 200
+            assert len(limiter.acquire_log) == after_first + 1
+
+            # 3. Active watch-item cap enforced at MAX_ACTIVE_WATCH_ITEMS (12)
+            created_ids: list[int] = []
+            for idx in range(MAX_ACTIVE_WATCH_ITEMS):
+                w = await client.post(
+                    "/api/watch",
+                    json={
+                        "teaching_class_id": f"TC_CAP_{idx:02d}",
+                        "course_name": f"容量测试课程 {idx}",
+                        "course_type_code": "XGXK",
+                    },
+                )
+                assert w.status_code == 201
+                created_ids.append(w.json()["id"])
+
+            over_cap = await client.post(
+                "/api/watch",
+                json={
+                    "teaching_class_id": "TC_CAP_OVER",
+                    "course_name": "超限课程",
+                    "course_type_code": "XGXK",
+                },
+            )
+            assert over_cap.status_code == 409
+
+            # 4. PATCH conflict group, POST reorder, and POST cleanup work end-to-end
+            patch_resp = await client.patch(
+                f"/api/watch/{created_ids[0]}",
+                json={"conflict_group_id": "备选A组"},
+            )
+            assert patch_resp.status_code == 200
+            assert patch_resp.json()["conflict_group_id"] == "备选A组"
+
+            reversed_ids = list(reversed(created_ids))
+            reorder_resp = await client.post(
+                "/api/watch/reorder",
+                json={"item_ids": reversed_ids},
+            )
+            assert reorder_resp.status_code == 200
+            assert [it["id"] for it in reorder_resp.json()["items"]] == reversed_ids
+
+            runtime.db.update_watch_status(created_ids[0], WatchStatus.BLOCKED, message="不可选")
+            cleanup_resp = await client.post("/api/watch/cleanup")
+            assert cleanup_resp.status_code == 200
+            assert cleanup_resp.json()["removed_count"] == 1
+
+            # 5. GZip compresses large static assets while leaving SSE uncompressed
+            css_resp = await client.get(
+                "/static/app.css",
+                headers={"Accept-Encoding": "gzip"},
+            )
+            assert css_resp.status_code == 200
+            assert css_resp.headers.get("content-encoding") == "gzip"
+
+            # 6. Exhausting EventBus subscriber cap returns HTTP 503 on /api/events
+            held_subs = [
+                runtime.event_bus.subscribe()
+                for _ in range(runtime.event_bus.max_subscribers)
+            ]
+            try:
+                overflow_sse = await client.get("/api/events")
+                assert overflow_sse.status_code == 503
+            finally:
+                for sub in held_subs:
+                    await sub.aclose()

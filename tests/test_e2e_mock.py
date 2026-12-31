@@ -487,3 +487,79 @@ async def test_e2e_batch_switch_marks_stale_and_timetable_loads(
         watch_items = (await client.get("/api/watch")).json()["items"]
         updated_item = next(item for item in watch_items if item["id"] == watch_id)
         assert updated_item["status"] == "STALE_BATCH"
+
+
+async def test_e2e_static_ui_csp_hygiene_and_watch_ergonomics(
+    clean_ynu_env: None,
+    tmp_data_dir: Path,
+) -> None:
+    async with _running_mock_app(tmp_data_dir) as app, _make_client(app) as client:
+        # 1. Verify SPA + static assets satisfy strict CSP hygiene and carry new UX affordances
+        index_resp = await client.get("/")
+        assert index_resp.status_code == 200
+        assert "default-src 'self'" in index_resp.headers.get("content-security-policy", "")
+        html = index_resp.text
+        assert '<script src="/static/theme-init.js"></script>' in html
+        assert 'id="monitor-safety-pill"' in html
+        assert 'id="monitor-countdown-badge"' in html
+        assert 'id="search-force-refresh-btn"' in html
+        assert 'id="filter-only-available"' in html
+        assert 'id="watch-cleanup-btn"' in html
+        assert 'id="theme-radio-system"' in html
+        assert 'id="settings-notify-btn"' in html
+        assert "style=" not in html
+        # Zero inline <script> blocks (every <script> tag must have a src= attribute)
+        for script_tag in re.findall(r"<script\b[^>]*>", html, flags=re.IGNORECASE):
+            assert "src=" in script_tag.lower()
+
+        theme_js = (await client.get("/static/theme-init.js")).text
+        app_js = (await client.get("/static/app.js")).text
+        app_css = (await client.get("/static/app.css")).text
+        assert "color-scheme" in theme_js
+        for forbidden in (".style.", "innerHTML", "outerHTML", "insertAdjacentHTML", "eval("):
+            assert forbidden not in app_js
+            assert forbidden not in theme_js
+        assert "content-visibility: auto" in app_css
+        assert ".seat-meter" in app_css
+
+        # 2. Verify live ergonomic workflow: login -> add 2 watch items -> edit group -> reorder
+        await _login(client)
+        w1 = (
+            await client.post(
+                "/api/watch",
+                json={
+                    "teaching_class_id": "TC_TJKC_001",
+                    "course_name": "机器学习导论",
+                    "course_type_code": "TJKC",
+                },
+            )
+        ).json()
+        w2 = (
+            await client.post(
+                "/api/watch",
+                json={
+                    "teaching_class_id": "TC_XGXK_001",
+                    "course_name": "云南民族文化赏析",
+                    "course_type_code": "XGXK",
+                },
+            )
+        ).json()
+
+        patched = await client.patch(
+            f"/api/watch/{w1['id']}",
+            json={"conflict_group_id": "主修优先组"},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["conflict_group_id"] == "主修优先组"
+
+        reordered = await client.post(
+            "/api/watch/reorder",
+            json={"item_ids": [w2["id"], w1["id"]]},
+        )
+        assert reordered.status_code == 200
+        assert [it["id"] for it in reordered.json()["items"]] == [w2["id"], w1["id"]]
+
+        health = (await client.get("/api/health")).json()
+        assert health["ok"] is True
+        assert health["active_watch_count"] == 2
+        assert health["safety"]["safety_level"] == "safe"

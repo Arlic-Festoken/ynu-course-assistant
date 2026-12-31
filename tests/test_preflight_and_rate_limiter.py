@@ -12,7 +12,12 @@ import httpx
 import pytest
 
 from ynu_course_assistant.config import AppConfig
-from ynu_course_assistant.engine import PreflightReport, RateLimiter, run_preflight
+from ynu_course_assistant.engine import (
+    PreflightReport,
+    RateLimiter,
+    SafetyTelemetry,
+    run_preflight,
+)
 from ynu_course_assistant.mock_server import create_mock_ynu_app
 from ynu_course_assistant.protocol import YnuApiClient
 
@@ -737,3 +742,64 @@ async def test_rate_limiter_propagates_sleeper_exception_and_skips_dead_waiters(
         await asyncio.wait_for(live_interactive, timeout=1.0)
     with pytest.raises(RuntimeError, match="sleeper failed"):
         await asyncio.wait_for(live_monitor, timeout=1.0)
+
+
+async def test_rate_limiter_rolling_budget_adaptive_latency_and_retry_after() -> None:
+    now = 1_000.0
+    sleeps: list[float] = []
+
+    async def fake_sleeper(delay: float) -> None:
+        nonlocal now
+        sleeps.append(delay)
+        now += delay
+
+    limiter = RateLimiter(
+        poll_interval_min_sec=10.0,
+        poll_interval_max_sec=10.0,
+        min_request_gap_sec=2.0,
+        max_requests_per_minute=6,
+        clock=lambda: now,
+        sleeper=fake_sleeper,
+    )
+
+    # First 6 requests space out by 2.0s each: t = 1000, 1002, 1004, 1006, 1008, 1010.
+    for _ in range(6):
+        await limiter.acquire("monitor")
+    assert now == pytest.approx(1010.0)
+
+    # 7th request hits the 6-req/60s rolling budget -> must wait until t = 1060.0 (+50.0s).
+    await limiter.acquire("monitor")
+    assert now == pytest.approx(1060.0)
+    assert sleeps[-1] == pytest.approx(50.0)
+
+    # Adaptive latency slowdown scales multiplier 1.0 -> 1.5 (>2000ms) -> 2.0 (>4000ms)
+    assert limiter.adaptive_multiplier == pytest.approx(1.0)
+    limiter.observe_latency(2600.0)
+    assert limiter.adaptive_multiplier == pytest.approx(1.5)
+    assert limiter.effective_min_gap_sec == pytest.approx(3.0)
+    assert limiter.next_cycle_delay() == pytest.approx(15.0)
+
+    # Feed high latency samples so EWMA crosses 4000ms
+    for _ in range(6):
+        limiter.observe_latency(4800.0)
+    assert limiter.adaptive_multiplier == pytest.approx(2.0)
+    assert limiter.effective_min_gap_sec == pytest.approx(4.0)
+    assert limiter.next_cycle_delay() == pytest.approx(20.0)
+
+    # Fast latency samples recover EWMA smoothly back to 1.0x
+    for _ in range(15):
+        limiter.observe_latency(180.0)
+    assert limiter.adaptive_multiplier == pytest.approx(1.0)
+
+    # Upstream Retry-After overrides default 30s step-1 backoff
+    paused_1, delay_1 = limiter.record_rate_limit(retry_after_sec=45.0)
+    assert paused_1 is False
+    assert delay_1 == pytest.approx(45.0)
+    telem = limiter.telemetry()
+    assert isinstance(telem, SafetyTelemetry)
+    assert telem.safety_level == "throttled"
+    assert telem.adaptive_multiplier == pytest.approx(2.5)
+    assert telem.max_requests_per_minute == 6
+
+    paused_telem = limiter.telemetry(paused=True)
+    assert paused_telem.safety_level == "paused"

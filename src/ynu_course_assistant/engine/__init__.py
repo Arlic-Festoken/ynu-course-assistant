@@ -13,9 +13,15 @@ from ynu_course_assistant.engine.notifier import (
     EventBus,
     EventSubscription,
     Notifier,
+    TooManySubscribersError,
 )
 from ynu_course_assistant.engine.preflight import PreflightReport, run_preflight
-from ynu_course_assistant.engine.rate_limiter import Priority, RateLimiter
+from ynu_course_assistant.engine.rate_limiter import (
+    Priority,
+    RateLimiter,
+    SafetyLevel,
+    SafetyTelemetry,
+)
 from ynu_course_assistant.engine.session_manager import (
     BatchNotFoundError,
     ChallengeInvalidError,
@@ -39,9 +45,12 @@ __all__ = [
     "PreflightReport",
     "Priority",
     "RateLimiter",
+    "SafetyLevel",
+    "SafetyTelemetry",
     "SessionManager",
     "SessionNotActiveError",
     "SessionSnapshot",
     "SessionState",
+    "TooManySubscribersError",
     "run_preflight",
 ]

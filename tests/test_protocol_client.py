@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import AsyncIterator
 from email.utils import formatdate
 from urllib.parse import parse_qs
 
@@ -12,6 +13,7 @@ import pytest
 from ynu_course_assistant.config import AppConfig
 from ynu_course_assistant.mock_server import MockYnuState, create_mock_ynu_app
 from ynu_course_assistant.protocol import (
+    MAX_RETRY_AFTER_SEC,
     AuthContext,
     AuthExpiredSignal,
     CourseType,
@@ -19,6 +21,7 @@ from ynu_course_assistant.protocol import (
     UpstreamHttpError,
     YnuApiClient,
     YnuProtocolError,
+    parse_retry_after,
 )
 from ynu_course_assistant.protocol.client import _sanitize_detail
 from ynu_course_assistant.protocol.endpoints import (
@@ -1317,3 +1320,96 @@ async def test_waf_403_html_with_session_id_and_request_token_classifies_as_rate
     assert "p%20w%21" not in redacted
     assert "p+w%21" not in redacted
     assert redacted.count("[REDACTED]") == 3
+
+
+async def test_retry_after_parsing_bounded_response_and_latency_observer() -> None:
+    # 1. parse_retry_after handles integer seconds, HTTP-date, clamping, and invalid input
+    assert parse_retry_after("45") == 45.0
+    assert parse_retry_after("0") == 0.0
+    assert parse_retry_after("-5") is None
+    assert parse_retry_after("99999") == MAX_RETRY_AFTER_SEC
+    assert parse_retry_after("not-a-date") is None
+    assert parse_retry_after(None) is None
+
+    future_http_date = formatdate(time.time() + 40.0, usegmt=True)
+    parsed_date = parse_retry_after(future_http_date)
+    assert parsed_date is not None
+    assert 30.0 <= parsed_date <= 45.0
+
+    # 2. HTTP 429 forwards parsed Retry-After on RateLimitSignal
+    def rl_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, text="Too Many Requests", headers={"Retry-After": "45"})
+
+    creds = AuthContext(
+        generation=1,
+        token="tok-1",
+        cookie_weu="weu-1",
+        cookie_jsessionid="js-1",
+    )
+    rl_client = YnuApiClient(
+        base_url="https://xk.ynu.edu.cn",
+        transport=httpx.MockTransport(rl_handler),
+    )
+    try:
+        with pytest.raises(RateLimitSignal) as exc_info:
+            await rl_client.list_batches(creds)
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.retry_after_sec == 45.0
+    finally:
+        await rl_client.aclose()
+
+    # 3. Oversized Content-Length and oversized streamed body without Content-Length fail fast
+    class _ChunkedOverflowStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for _ in range(8):
+                yield b"x" * 200
+
+    def huge_cl_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Length": "9999999", "Content-Type": "application/json"},
+            content=b"{}",
+        )
+
+    def huge_stream_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/json"},
+            stream=_ChunkedOverflowStream(),
+        )
+
+    bounded_cl_client = YnuApiClient(
+        base_url="https://xk.ynu.edu.cn",
+        transport=httpx.MockTransport(huge_cl_handler),
+        max_response_bytes=1024,
+    )
+    bounded_stream_client = YnuApiClient(
+        base_url="https://xk.ynu.edu.cn",
+        transport=httpx.MockTransport(huge_stream_handler),
+        max_response_bytes=1024,
+    )
+    try:
+        with pytest.raises(YnuProtocolError, match="exceeded safe size limit"):
+            await bounded_cl_client.list_batches(creds)
+        with pytest.raises(YnuProtocolError, match="exceeded safe size limit"):
+            await bounded_stream_client.list_batches(creds)
+    finally:
+        await bounded_cl_client.aclose()
+        await bounded_stream_client.aclose()
+
+    # 4. Latency observer receives positive millisecond samples and updates last_latency_ms
+    samples: list[float] = []
+    mock_app, _ = create_mock_ynu_app()
+    obs_client = YnuApiClient(
+        base_url="https://xk.ynu.edu.cn",
+        transport=httpx.ASGITransport(app=mock_app),
+    )
+    obs_client.register_latency_observer(samples.append)
+    try:
+        assert obs_client.last_latency_ms is None
+        await obs_client.probe_reachability()
+        assert len(samples) == 1
+        assert samples[0] >= 0.0
+        assert obs_client.last_latency_ms == samples[0]
+    finally:
+        await obs_client.aclose()

@@ -7,19 +7,37 @@ import math
 import secrets
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ynu_course_assistant.config import AppConfig
 
 LAN_SESSION_COOKIE_NAME: str = "ynu_lan_session"
 MAX_PIN_FAILURES: int = 5
 PIN_LOCKOUT_SECONDS: float = 300.0
+MAX_REQUEST_BODY_BYTES: int = 64 * 1024
+MAX_LAN_API_REQUESTS_PER_MINUTE: int = 90
+_LAN_FLOOD_WINDOW_SEC: float = 60.0
 _MAX_TRACKED_IPS: int = 1024
+
+SECURITY_RESPONSE_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (
+        b"content-security-policy",
+        b"default-src 'self'; img-src 'self' data:; style-src 'self'; "
+        b"script-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
+        b"base-uri 'self'; form-action 'self'",
+    ),
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+)
 
 ALLOWED_LOCAL_HOSTS: frozenset[str] = frozenset(
     {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
@@ -39,6 +57,9 @@ LAN_AUTH_REQUIRED_DETAIL: str = "LAN PIN authentication required"
 LAN_READONLY_DETAIL: str = (
     "当前为局域网只读模式，请在电脑本机（127.0.0.1）执行登录或写操作"
 )
+CROSS_ORIGIN_FORBIDDEN_DETAIL: str = "Cross-origin write request rejected"
+PAYLOAD_TOO_LARGE_DETAIL: str = "请求体过大，已拒绝以保护本地服务"
+LAN_FLOOD_DETAIL: str = "局域网请求过于频繁，已触发本地限流保护，请稍后再试"
 
 
 def _parse_valid_port(port_str: str) -> int | None:
@@ -145,19 +166,28 @@ class LanAuthGuard:
         lockout_sec: float = PIN_LOCKOUT_SECONDS,
         signing_key: bytes | None = None,
         cookie_name: str = LAN_SESSION_COOKIE_NAME,
+        max_body_bytes: int = MAX_REQUEST_BODY_BYTES,
+        max_lan_rpm: int = MAX_LAN_API_REQUESTS_PER_MINUTE,
     ) -> None:
         if max_failures < 1:
             raise ValueError(f"max_failures must be >= 1, got {max_failures}")
         if not math.isfinite(lockout_sec) or lockout_sec <= 0.0:
             raise ValueError(f"lockout_sec must be finite and > 0, got {lockout_sec}")
+        if max_body_bytes < 1024:
+            raise ValueError(f"max_body_bytes must be >= 1024, got {max_body_bytes}")
+        if max_lan_rpm < 10:
+            raise ValueError(f"max_lan_rpm must be >= 10, got {max_lan_rpm}")
 
         self._config = config
         self._clock = clock
         self._max_failures = max_failures
         self._lockout_sec = lockout_sec
         self._cookie_name = cookie_name
+        self._max_body_bytes = max_body_bytes
+        self._max_lan_rpm = max_lan_rpm
         self._lock = threading.Lock()
         self._attempts: dict[str, _AttemptRecord] = {}
+        self._lan_request_windows: dict[str, deque[float]] = {}
 
         if config.lan:
             if pin is not None:
@@ -194,6 +224,55 @@ class LanAuthGuard:
     @property
     def cookie_name(self) -> str:
         return self._cookie_name
+
+    @property
+    def max_body_bytes(self) -> int:
+        return self._max_body_bytes
+
+    def _is_valid_same_origin(self, request: Request, host_hostname: str) -> bool:
+        origin = request.headers.get("origin", "").strip()
+        if not origin:
+            return True
+        if origin.lower() == "null":
+            return False
+        parsed = urlparse(origin)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return False
+        origin_host = parsed.hostname.lower()
+        normalized_host = host_hostname.strip("[]").lower()
+        if origin_host == normalized_host:
+            return True
+        return not self._config.lan and origin_host in ALLOWED_LOCAL_HOSTS
+
+    def _check_lan_flood(self, client_ip: str) -> int | None:
+        """Enforce per-IP rolling 60s request budget for non-loopback LAN clients."""
+        key = client_ip.strip() or "<unknown>"
+        now = self._clock()
+        cutoff = now - _LAN_FLOOD_WINDOW_SEC
+        with self._lock:
+            if len(self._lan_request_windows) > _MAX_TRACKED_IPS:
+                stale_ips = [
+                    ip
+                    for ip, dq in self._lan_request_windows.items()
+                    if not dq or dq[-1] <= cutoff
+                ]
+                for ip in stale_ips:
+                    self._lan_request_windows.pop(ip, None)
+                while len(self._lan_request_windows) > _MAX_TRACKED_IPS:
+                    oldest_ip = next(iter(self._lan_request_windows))
+                    self._lan_request_windows.pop(oldest_ip, None)
+
+            window = self._lan_request_windows.get(key)
+            if window is None:
+                window = deque()
+                self._lan_request_windows[key] = window
+            while window and window[0] <= cutoff:
+                window.popleft()
+            if len(window) >= self._max_lan_rpm:
+                retry_after = max(1, math.ceil((window[0] + _LAN_FLOOD_WINDOW_SEC) - now))
+                return retry_after
+            window.append(now)
+            return None
 
     def extract_client_ip(self, request: Request) -> str:
         return extract_client_ip(request)
@@ -311,13 +390,32 @@ class LanAuthGuard:
             return (False, None)
 
     def check_request(self, request: Request) -> JSONResponse | None:
-        """Evaluate Host-header, loopback, LAN PIN, and --lan-readonly policies."""
+        """Evaluate Host-header, Origin CSRF, body size, loopback, LAN PIN, flood, and readonly."""
         host_headers = request.headers.getlist("host")
-        if len(host_headers) != 1 or extract_host_hostname(host_headers[0]) is None:
+        host_hostname = (
+            extract_host_hostname(host_headers[0]) if len(host_headers) == 1 else None
+        )
+        if host_hostname is None:
             detail = (
                 LOCAL_HOST_FORBIDDEN_DETAIL if not self._config.lan else INVALID_HOST_DETAIL
             )
             return JSONResponse(status_code=403, content={"detail": detail})
+
+        method = request.method.upper()
+        if method in {"POST", "PUT", "PATCH", "DELETE"} and not self._is_valid_same_origin(
+            request, host_hostname
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": CROSS_ORIGIN_FORBIDDEN_DETAIL},
+            )
+
+        raw_cl = request.headers.get("content-length", "").strip()
+        if raw_cl.isascii() and raw_cl.isdigit() and int(raw_cl) > self._max_body_bytes:
+            return JSONResponse(
+                status_code=413,
+                content={"detail": PAYLOAD_TOO_LARGE_DETAIL},
+            )
 
         if not self._config.lan:
             if not self.is_trusted_loopback_request(request):
@@ -332,10 +430,18 @@ class LanAuthGuard:
 
         path = request.url.path
         normalized_path = path.rstrip("/") or "/"
-        method = request.method.upper()
 
         if method in {"GET", "HEAD"} and _is_public_static_path(path):
             return None
+
+        if normalized_path.startswith("/api/") or normalized_path.startswith("/_mock"):
+            retry_after = self._check_lan_flood(extract_client_ip(request))
+            if retry_after is not None:
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": LAN_FLOOD_DETAIL},
+                    headers={"Retry-After": str(retry_after)},
+                )
 
         if normalized_path == "/api/lan-auth/status" and method in {"GET", "HEAD"}:
             return None
@@ -365,7 +471,7 @@ class LanAuthGuard:
 
 
 class SecurityMiddleware:
-    """Pure ASGI middleware enforcing local DNS-rebinding & LAN PIN/read-only guards."""
+    """Pure ASGI middleware enforcing security headers, body caps, DNS-rebinding & LAN guards."""
 
     def __init__(self, app: ASGIApp, guard: LanAuthGuard) -> None:
         self.app = app
@@ -376,26 +482,91 @@ class SecurityMiddleware:
             await self.app(scope, receive, send)
             return
 
+        async def _send_with_security_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                raw_headers: list[tuple[bytes, bytes]] = list(message.get("headers", []))
+                existing = {name.lower() for name, _ in raw_headers}
+                for hdr_name, hdr_val in SECURITY_RESPONSE_HEADERS:
+                    if hdr_name not in existing:
+                        raw_headers.append((hdr_name, hdr_val))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
         request = Request(scope)
         rejection = self._guard.check_request(request)
         if rejection is not None:
-            await rejection(scope, receive, send)
+            await rejection(scope, receive, _send_with_security_headers)
             return
 
-        await self.app(scope, receive, send)
+        method = str(scope.get("method", "GET")).upper()
+        if method not in {"POST", "PUT", "PATCH", "DELETE"}:
+            await self.app(scope, receive, _send_with_security_headers)
+            return
+
+        # Enforce hard 64 KiB body cap upfront for both Content-Length and chunked streams.
+        max_bytes = self._guard.max_body_bytes
+        chunks: list[bytes] = []
+        bytes_received = 0
+        disconnected = False
+
+        while True:
+            msg = await receive()
+            msg_type = msg.get("type")
+            if msg_type == "http.disconnect":
+                disconnected = True
+                break
+            if msg_type != "http.request":
+                continue
+            body_chunk = msg.get("body", b"")
+            if isinstance(body_chunk, (bytes, bytearray)) and body_chunk:
+                bytes_received += len(body_chunk)
+                if bytes_received > max_bytes:
+                    too_large = JSONResponse(
+                        status_code=413,
+                        content={"detail": PAYLOAD_TOO_LARGE_DETAIL},
+                    )
+                    await too_large(scope, receive, _send_with_security_headers)
+                    return
+                chunks.append(bytes(body_chunk))
+            if not msg.get("more_body", False):
+                break
+
+        buffered_body = b"".join(chunks)
+        body_replayed = False
+
+        async def _replay_receive() -> Message:
+            nonlocal body_replayed
+            if not body_replayed:
+                body_replayed = True
+                if disconnected:
+                    return {"type": "http.disconnect"}
+                return {
+                    "type": "http.request",
+                    "body": buffered_body,
+                    "more_body": False,
+                }
+            return await receive()
+
+        await self.app(scope, _replay_receive, _send_with_security_headers)
 
 
 __all__ = [
     "ALLOWED_LOCAL_HOSTS",
+    "CROSS_ORIGIN_FORBIDDEN_DETAIL",
     "INVALID_HOST_DETAIL",
     "LAN_AUTH_REQUIRED_DETAIL",
+    "LAN_FLOOD_DETAIL",
     "LAN_READONLY_DETAIL",
     "LAN_SESSION_COOKIE_NAME",
     "LOCAL_HOST_FORBIDDEN_DETAIL",
     "LOOPBACK_CLIENT_NAMES",
     "LanAuthGuard",
+    "MAX_LAN_API_REQUESTS_PER_MINUTE",
     "MAX_PIN_FAILURES",
+    "MAX_REQUEST_BODY_BYTES",
+    "PAYLOAD_TOO_LARGE_DETAIL",
     "PIN_LOCKOUT_SECONDS",
+    "SECURITY_RESPONSE_HEADERS",
     "SecurityMiddleware",
     "extract_client_ip",
     "extract_host_hostname",

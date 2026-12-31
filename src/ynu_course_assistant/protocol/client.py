@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import contextlib
 import http.cookiejar
 import logging
+import math
 import re
 import ssl
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from datetime import UTC
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from types import TracebackType
 from typing import Any
@@ -117,6 +119,42 @@ _SECRET_KV_RE = re.compile(
     r"(?i)(loginPwd|token|_WEU|JSESSIONID)=([^&\s;\"'<>]+)",
 )
 
+MAX_RESPONSE_BYTES: int = 4 * 1024 * 1024
+MAX_CAPTCHA_BYTES: int = 512 * 1024
+MAX_RETRY_AFTER_SEC: float = 600.0
+DEFAULT_MAX_CONNECTIONS: int = 4
+DEFAULT_MAX_KEEPALIVE_CONNECTIONS: int = 2
+DEFAULT_KEEPALIVE_EXPIRY_SEC: float = 30.0
+
+
+def parse_retry_after(header_value: str | None) -> float | None:
+    """Parse HTTP Retry-After header (seconds or HTTP-date), clamped to [0, 600]."""
+    if not header_value:
+        return None
+    raw = header_value.strip()
+    if not raw:
+        return None
+    if raw.isascii() and raw.isdigit():
+        if len(raw) > 8:
+            return MAX_RETRY_AFTER_SEC
+        return min(float(int(raw)), MAX_RETRY_AFTER_SEC)
+    try:
+        numeric = float(raw)
+    except ValueError:
+        numeric = float("nan")
+    if math.isfinite(numeric) and numeric >= 0.0:
+        return min(numeric, MAX_RETRY_AFTER_SEC)
+    try:
+        parsed = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    delta = (parsed.astimezone(UTC) - datetime.now(UTC)).total_seconds()
+    if delta <= 0.0:
+        return 0.0
+    return min(delta, MAX_RETRY_AFTER_SEC)
+
 
 class YnuProtocolError(Exception):
     """Base exception for YNU undergraduate protocol failures."""
@@ -134,9 +172,15 @@ class AuthExpiredSignal(YnuProtocolError):
 class RateLimitSignal(YnuProtocolError):
     """Raised when an upstream response indicates rate-limiting or WAF throttling."""
 
-    def __init__(self, status_code: int, detail: str = "Rate limited") -> None:
+    def __init__(
+        self,
+        status_code: int,
+        detail: str = "Rate limited",
+        retry_after_sec: float | None = None,
+    ) -> None:
         self.status_code = status_code
         self.detail = detail
+        self.retry_after_sec = retry_after_sec
         super().__init__(detail)
 
 
@@ -362,18 +406,39 @@ class YnuApiClient:
         verify_tls: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_sec: float = 10.0,
+        *,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
+        max_captcha_bytes: int = MAX_CAPTCHA_BYTES,
+        on_latency: Callable[[float], None] | None = None,
     ) -> None:
         self.base_url = normalize_base_url(base_url)
         self.verify_tls = verify_tls
         self.timeout_sec = timeout_sec
+        self.max_response_bytes = max_response_bytes
+        self.max_captcha_bytes = max_captcha_bytes
         self._clock_offset_ms: int = 0
+        self._last_latency_ms: float | None = None
+        self._latency_observers: list[Callable[[float], None]] = []
+        if on_latency is not None:
+            self._latency_observers.append(on_latency)
 
         logging.getLogger("httpx").setLevel(logging.WARNING)
         logging.getLogger("httpcore").setLevel(logging.WARNING)
 
         isolated_jar = http.cookiejar.CookieJar(policy=_NoStoreCookiePolicy())
+        connect_timeout = min(5.0, timeout_sec)
         client_kwargs: dict[str, Any] = {
-            "timeout": httpx.Timeout(timeout_sec),
+            "timeout": httpx.Timeout(
+                connect=connect_timeout,
+                read=timeout_sec,
+                write=connect_timeout,
+                pool=connect_timeout,
+            ),
+            "limits": httpx.Limits(
+                max_connections=DEFAULT_MAX_CONNECTIONS,
+                max_keepalive_connections=DEFAULT_MAX_KEEPALIVE_CONNECTIONS,
+                keepalive_expiry=DEFAULT_KEEPALIVE_EXPIRY_SEC,
+            ),
             "follow_redirects": False,
             "cookies": isolated_jar,
             "trust_env": False,
@@ -386,6 +451,66 @@ class YnuApiClient:
             client_kwargs["verify"] = False
 
         self._client = httpx.AsyncClient(**client_kwargs)
+
+    @property
+    def last_latency_ms(self) -> float | None:
+        return self._last_latency_ms
+
+    def register_latency_observer(self, callback: Callable[[float], None]) -> None:
+        """Register a synchronous callback invoked with upstream RTT in milliseconds."""
+        if callback not in self._latency_observers:
+            self._latency_observers.append(callback)
+
+    def _notify_latency(self, latency_ms: float) -> None:
+        self._last_latency_ms = latency_ms
+        for cb in list(self._latency_observers):
+            with contextlib.suppress(Exception):
+                cb(latency_ms)
+
+    async def _send_bounded(
+        self,
+        method: str,
+        url: str,
+        *,
+        max_bytes: int,
+        params: Mapping[str, str] | None = None,
+        data: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        record_latency: bool = True,
+    ) -> httpx.Response:
+        """Send an upstream HTTP request with strict response-body size bounds."""
+        started = time.perf_counter()
+        async with self._client.stream(
+            method,
+            url,
+            params=params,
+            data=data,
+            headers=headers,
+            follow_redirects=False,
+        ) as stream_resp:
+            raw_cl = stream_resp.headers.get("content-length", "").strip()
+            if raw_cl.isascii() and raw_cl.isdigit() and int(raw_cl) > max_bytes:
+                raise UpstreamHttpError(
+                    status_code=stream_resp.status_code,
+                    detail=f"Upstream response exceeded safe size limit ({max_bytes} bytes)",
+                )
+            buf = bytearray()
+            async for chunk in stream_resp.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise UpstreamHttpError(
+                        status_code=stream_resp.status_code,
+                        detail=f"Upstream response exceeded safe size limit ({max_bytes} bytes)",
+                    )
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            if record_latency:
+                self._notify_latency(latency_ms)
+            return httpx.Response(
+                status_code=stream_resp.status_code,
+                headers=stream_resp.headers,
+                content=bytes(buf),
+                request=stream_resp.request,
+            )
 
     @classmethod
     def from_config(
@@ -484,7 +609,15 @@ class YnuApiClient:
         headers = build_prelogin_headers(self.base_url)
         started = time.perf_counter()
         try:
-            resp = await self._client.get(url, headers=headers, follow_redirects=False)
+            resp = await self._send_bounded(
+                "GET",
+                url,
+                max_bytes=self.max_response_bytes,
+                headers=headers,
+            )
+        except UpstreamHttpError as exc:
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            return (False, exc.status_code, latency_ms, 0, exc.detail)
         except httpx.HTTPError as exc:
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
             logger.warning("Reachability probe failed: %s", type(exc).__name__)
@@ -506,7 +639,12 @@ class YnuApiClient:
         url = build_url(self.base_url, INDEX_PATH)
         headers = build_prelogin_headers(self.base_url)
         try:
-            resp = await self._client.get(url, headers=headers, follow_redirects=False)
+            resp = await self._send_bounded(
+                "GET",
+                url,
+                max_bytes=self.max_response_bytes,
+                headers=headers,
+            )
         except httpx.HTTPError as exc:
             logger.warning("Clock sync failed: %s", type(exc).__name__)
             raise UpstreamHttpError(
@@ -524,10 +662,11 @@ class YnuApiClient:
         # Step 0: initialize cookie + opportunistic clock sync
         index_url = build_url(self.base_url, INDEX_PATH)
         try:
-            idx_resp = await self._client.get(
+            idx_resp = await self._send_bounded(
+                "GET",
                 index_url,
+                max_bytes=self.max_response_bytes,
                 headers=build_prelogin_headers(self.base_url),
-                follow_redirects=False,
             )
         except httpx.HTTPError as exc:
             raise UpstreamHttpError(
@@ -542,6 +681,7 @@ class YnuApiClient:
             raise RateLimitSignal(
                 status_code=idx_resp.status_code,
                 detail=f"CAPTCHA init rate limited (HTTP {idx_resp.status_code})",
+                retry_after_sec=parse_retry_after(idx_resp.headers.get("Retry-After")),
             )
         if idx_resp.status_code >= 500:
             raise UpstreamHttpError(
@@ -555,11 +695,12 @@ class YnuApiClient:
         # Step 1: request CAPTCHA token (vtoken)
         vcode_url = build_url(self.base_url, VCODE_TOKEN_PATH)
         try:
-            vcode_resp = await self._client.get(
+            vcode_resp = await self._send_bounded(
+                "GET",
                 vcode_url,
+                max_bytes=self.max_response_bytes,
                 params={"timestamp": str(self._now_ms())},
                 headers=build_prelogin_headers(self.base_url, cookies, xhr=True),
-                follow_redirects=False,
             )
         except httpx.HTTPError as exc:
             raise UpstreamHttpError(
@@ -576,6 +717,7 @@ class YnuApiClient:
             raise RateLimitSignal(
                 status_code=vcode_resp.status_code,
                 detail=f"CAPTCHA token rate limited (HTTP {vcode_resp.status_code})",
+                retry_after_sec=parse_retry_after(vcode_resp.headers.get("Retry-After")),
             )
         if vcode_resp.status_code != 200:
             raise UpstreamHttpError(
@@ -602,11 +744,12 @@ class YnuApiClient:
         # Step 2: download raw CAPTCHA image bytes
         img_url = build_url(self.base_url, VCODE_IMAGE_PATH)
         try:
-            img_resp = await self._client.get(
+            img_resp = await self._send_bounded(
+                "GET",
                 img_url,
+                max_bytes=self.max_captcha_bytes,
                 params={"vtoken": vtoken},
                 headers=build_prelogin_headers(self.base_url, cookies, accept=ACCEPT_IMAGE),
-                follow_redirects=False,
             )
         except httpx.HTTPError as exc:
             raise UpstreamHttpError(
@@ -624,6 +767,7 @@ class YnuApiClient:
                 raise RateLimitSignal(
                     status_code=img_resp.status_code,
                     detail=f"CAPTCHA image rate limited (HTTP {img_resp.status_code})",
+                    retry_after_sec=parse_retry_after(img_resp.headers.get("Retry-After")),
                 )
             raise UpstreamHttpError(
                 status_code=img_resp.status_code,
@@ -674,11 +818,12 @@ class YnuApiClient:
         headers = build_prelogin_headers(self.base_url, cookies, xhr=True)
 
         try:
-            resp = await self._client.get(
+            resp = await self._send_bounded(
+                "GET",
                 url,
+                max_bytes=self.max_response_bytes,
                 params=params,
                 headers=headers,
-                follow_redirects=False,
             )
         except httpx.HTTPError as exc:
             logger.warning("Login request failed: %s", type(exc).__name__)
@@ -692,6 +837,7 @@ class YnuApiClient:
             raise RateLimitSignal(
                 status_code=resp.status_code,
                 detail=f"Login rate limited (HTTP {resp.status_code})",
+                retry_after_sec=parse_retry_after(resp.headers.get("Retry-After")),
             )
         if resp.status_code != 200:
             raise UpstreamHttpError(
@@ -746,13 +892,13 @@ class YnuApiClient:
         secrets = (creds.token, creds.cookie_weu, creds.cookie_jsessionid)
 
         try:
-            resp = await self._client.request(
+            resp = await self._send_bounded(
                 method,
                 url,
+                max_bytes=self.max_response_bytes,
                 params=params,
                 data=data,
                 headers=headers,
-                follow_redirects=False,
             )
         except httpx.HTTPError as exc:
             logger.warning(
@@ -792,6 +938,7 @@ class YnuApiClient:
             raise RateLimitSignal(
                 status_code=resp.status_code,
                 detail=f"Rate limited by upstream (HTTP {resp.status_code})",
+                retry_after_sec=parse_retry_after(resp.headers.get("Retry-After")),
             )
 
         if resp.status_code != 200:
